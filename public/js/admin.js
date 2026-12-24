@@ -1,0 +1,770 @@
+import { api, ApiError, badge, busy, field, formatDate, formatTime, h, logo, plural, setStatuses, signInPage, slipLines, STATUS, toast } from './common.js';
+import { randomPassword } from './password.js';
+
+const root = document.getElementById('app');
+const MAIL = { sent: 'Emailed', pending: 'Sending email', sending: 'Sending email', failed: 'Email failed', preview: 'Saved, not sent' };
+const MAIL_TONE = { sent: 'success', failed: 'failed', preview: 'muted' };
+const mailBadge = (status) => badge(MAIL_TONE[status] ?? 'info', MAIL[status]);
+const NO_FILTERS = { from: '', to: '', retailer: '', status: '', email: '' };
+const filters = { ...NO_FILTERS };
+
+let businessName = '';
+let setup = { needed: false };
+let account = { emailMode: '', failedEmails: 0, today: '' };
+let totalsDate = '';
+
+// ---- Shared pieces ----
+
+const warning = h('div', { role: 'status' });
+
+/** Shown on every admin page while a new order's email hasn't reached you. */
+function drawWarning() {
+  const count = account.failedEmails;
+  warning.replaceChildren(count ? h('div', { class: 'notice alert failed' },
+    h('p', {}, h('b', {}, `The email for ${plural(count, 'new order')} failed.`),
+      ` ${count === 1 ? 'The order is' : 'The orders are'} saved here. The portal keeps retrying for three days.`),
+    h('button', { class: 'button', type: 'button', onclick: () => {
+      Object.assign(filters, NO_FILTERS, { status: 'new', email: 'failed' });
+      if (location.hash === '#orders') route(); else location.hash = '#orders';
+    } }, count === 1 ? 'Show order' : 'Show orders')) : '');
+}
+
+async function refreshAccount() {
+  account = await api('/admin/me');
+  drawWarning();
+}
+
+function layout(current, ...content) {
+  const link = (key, label) => h('a', { href: `#${key}`, 'aria-current': current === key && 'page' }, label);
+  root.replaceChildren(
+    h('header', { class: 'top' }, h('div', { class: 'top-inner' },
+      h('a', { class: 'brand', href: '#orders' }, logo(businessName)),
+      h('nav', { 'aria-label': 'Main' },
+        link('orders', 'Orders'), link('totals', 'Totals'), link('products', 'Products'), link('retailers', 'Retailers'), link('emails', 'Emails')),
+      h('div', { class: 'who' }, h('a', { class: 'text-button', href: '#settings', 'aria-current': current === 'settings' && 'page' }, 'Settings'), h('button', {
+        class: 'text-button', type: 'button',
+        onclick: (event) => busy(event.currentTarget, async () => { await api('/admin/logout', { method: 'POST' }); showSignIn(); }),
+      }, 'Sign out')))),
+    h('main', { class: 'page' }, warning, ...content));
+}
+
+function openDialog(content, label) {
+  const dialog = h('dialog', { 'aria-label': label, onclose: () => dialog.remove() }, content);
+  document.body.append(dialog);
+  dialog.showModal();
+  return dialog;
+}
+
+/** A form in a dialog. It closes only after `save` succeeds. `remove` adds a Delete button. */
+function formDialog({ title, fields, action, save, remove, danger }) {
+  const error = h('p', { class: 'error', role: 'alert' });
+  const button = h('button', { class: `button primary${danger ? ' danger' : ''}`, type: 'submit' }, action);
+  const form = h('form', {
+    class: 'sheet',
+    onsubmit: (event) => {
+      event.preventDefault();
+      busy(button, async () => {
+        const values = Object.fromEntries(new FormData(form));
+        for (const box of form.querySelectorAll('[type=checkbox]')) values[box.name] = box.checked;
+        const after = await save(values);
+        dialog.close();
+        await route();
+        after?.();
+      }, error);
+    },
+  }, h('h2', {}, title), fields, error,
+  h('div', { class: 'actions' },
+    remove && h('button', { class: 'text-button danger first', type: 'button', onclick: () => { dialog.close(); remove(); } }, 'Delete'),
+    h('button', { class: 'button', type: 'button', onclick: () => dialog.close() }, 'Cancel'), button));
+  const dialog = openDialog(form, title);
+  return form;
+}
+
+/** A dialog for pasting rows from a spreadsheet, or choosing a CSV file. */
+function importDialog({ title, intro, placeholder, save }) {
+  const area = h('textarea', { id: 'f-table', name: 'table', rows: 9, required: true, spellcheck: 'false', placeholder });
+  const file = h('input', { id: 'f-file', type: 'file', accept: '.csv,.txt,text/csv', onchange: async () => { if (file.files[0]) area.value = await file.files[0].text(); } });
+  formDialog({ title, action: title, fields: [h('p', {}, intro), field('Your list', area), field('Or choose a CSV file', file)], save: ({ table }) => save(table) });
+}
+
+const input = (name, value = '', props = {}) => h('input', { id: `f-${name}`, name, value, autocomplete: 'off', ...props });
+const checkbox = (name, label, checked) =>
+  h('label', { class: 'check' }, h('input', { type: 'checkbox', name, checked }), label);
+const option = (value, label) => h('option', { value }, label);
+
+/** Filters table rows as you type. */
+function searchBox(label, rows, after) {
+  return h('input', { type: 'search', class: 'search', placeholder: label, 'aria-label': label, oninput: (event) => {
+    const words = event.target.value.toLowerCase().split(/\s+/).filter(Boolean);
+    for (const row of rows) row.hidden = !words.every((word) => row.dataset.search.includes(word));
+    after?.();
+  } });
+}
+
+function table(headings, rows) {
+  return h('table', { class: 'table' },
+    h('thead', {}, h('tr', {}, headings.map((heading) => h('th', { scope: 'col' }, heading)))), h('tbody', {}, rows));
+}
+
+/** A button that copies text and says so. */
+function copyButton(label, content) {
+  const button = h('button', { class: 'button primary', type: 'button', onclick: async () => {
+    try { await navigator.clipboard.writeText(content); button.textContent = 'Copied'; } catch { toast('Couldn’t copy. Select the text and copy it yourself.', 'failed'); }
+  } }, label);
+  return button;
+}
+
+/** The first visit to a new portal. Nobody has a password until it's chosen here. */
+function showSetup() {
+  const password = (name, label, hint) =>
+    field(label, h('input', { id: `f-${name}`, name, type: 'password', required: true, minlength: 10, maxlength: 200, autocomplete: 'new-password' }), hint);
+  root.replaceChildren(signInPage({
+    businessName,
+    title: businessName ? `Set up ${businessName}` : 'Set up your portal',
+    intro: 'Choose the password you’ll use to manage orders, products, retailers and settings.',
+    button: 'Save and continue',
+    fields: [
+      setup.codeNeeded && field('Setup code', input('code', '', { required: true, spellcheck: 'false' }), 'It’s in your server’s log. On Render, open the service and choose Logs.'),
+      !businessName && field('Business name', input('businessName', '', { required: true, maxlength: 60 }), 'Shown in the browser tab and in emails.'),
+      password('password', 'Admin password', 'At least 10 characters. It’s stored scrambled, so keep a note of it somewhere safe.'),
+      password('repeat', 'Repeat the password'),
+    ],
+    action: async ({ repeat, ...values }) => {
+      if (values.password !== repeat) throw new ApiError(400, { error: 'The two passwords don’t match.' });
+      // A new portal starts in this computer's time zone. It can be changed in Settings.
+      if (!businessName) values.timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      await api('/admin/setup', { method: 'POST', body: values });
+      setup.needed = false;
+      businessName ||= values.businessName;
+      await route();
+    },
+  }));
+  root.querySelector('input').focus();
+}
+
+function showSignIn() {
+  for (const dialog of document.querySelectorAll('dialog')) dialog.close();
+  if (setup.needed) return showSetup();
+  root.replaceChildren(signInPage({
+    businessName,
+    title: 'Admin',
+    intro: `Manage orders, products and retailers for ${businessName}.`,
+    fields: [field('Password', h('input', { id: 'password', name: 'password', type: 'password', required: true, autocomplete: 'current-password' }))],
+    action: async ({ password }) => { await api('/admin/login', { method: 'POST', body: { password } }); await route(); },
+  }));
+  document.getElementById('password').focus();
+}
+
+// ---- Orders ----
+
+const query = (extra = {}) =>
+  new URLSearchParams(Object.entries({ ...filters, ...extra }).filter(([, value]) => value)).toString();
+
+async function showOrders() {
+  const [first, { retailers }] = await Promise.all([api(`/admin/orders?${query()}`), api('/admin/retailers')]);
+
+  const list = h('tbody');
+  const csv = h('a', { class: 'button', href: `/api/admin/orders.csv?${query()}`, download: 'orders.csv' }, 'Download for Excel');
+  const empty = h('p', { class: 'empty' });
+  const more = h('button', { class: 'button more', type: 'button', onclick: () => busy(more, () => load(list.lastElementChild.dataset.id)) }, 'Show older orders');
+  let latest = 0;
+
+  function statusSelect(order) {
+    const select = h('select', {
+      'aria-label': `Status of order ${order.number}`, value: order.status,
+      onchange: async () => {
+        select.disabled = true;
+        try {
+          Object.assign(order, (await api(`/admin/orders/${order.id}`, { method: 'PATCH', body: { status: select.value } })).order);
+          toast(`Order ${order.number} marked ${STATUS[order.status].toLowerCase()}.`);
+          await refreshAccount();
+        } catch (error) {
+          select.value = order.status;
+          if (error.status === 401) showSignIn(); else toast(error.message, 'failed');
+        }
+        select.disabled = false;
+      },
+    }, Object.entries(STATUS).map(([value, label]) => option(value, label)));
+    return select;
+  }
+
+  const mailState = ({ emails }) => [
+    emails.order ? mailBadge(emails.order.status) : badge('neutral', 'Not emailed'),
+    emails.copy?.status === 'failed' && h('span', { class: 'sub' }, 'Retailer’s copy failed'),
+  ];
+
+  function orderRow(order) {
+    const mail = h('td', {}, mailState(order));
+    const row = h('tr', {},
+      h('td', {}, h('button', { class: 'serial serial-button', type: 'button', 'aria-label': `Open order ${order.number}`, onclick: () => openOrder(order, mail) }, String(order.number))),
+      h('td', { class: 'nowrap' }, formatDate(order.created_at), h('span', { class: 'sub' }, formatTime(order.created_at))),
+      h('td', { class: 'wide' }, h('b', {}, order.retailer_name),
+        h('span', { class: 'sub' }, order.items.slice(0, 4).map((i) => `${i.name} ${i.qty}`).join(', '),
+          order.items.length > 4 && ` and ${order.items.length - 4} more`)),
+      mail,
+      h('td', { class: 'last' }, statusSelect(order)));
+    row.dataset.id = order.id;
+    return row;
+  }
+
+  function openOrder(order, mail) {
+    const error = h('p', { class: 'error', role: 'alert' });
+
+    function mailLine(kind, label) {
+      const email = order.emails[kind];
+      const state = email ? `${MAIL[email.status]}${email.status === 'sent' && email.recipient ? ` to ${email.recipient}` : ''}`
+        : order.retailer_email ? 'Not emailed' : 'No email address when ordered';
+      const send = h('button', { class: 'button', type: 'button', onclick: () => busy(send, async () => {
+        Object.assign(order, (await api(`/admin/orders/${order.id}/email`, { method: 'POST', body: { kind } })).order);
+        mail.replaceChildren(...mailState(order).filter(Boolean));
+        await refreshAccount();
+        dialog.close();
+        openOrder(order, mail);
+        if (order.emails[kind].status === 'sent') toast(`Order ${order.number} emailed.`);
+      }, error) }, email?.status === 'sent' ? 'Send again' : 'Send email');
+      return h('li', {},
+        h('div', {}, h('b', {}, label), h('span', { class: `sub mail-${email?.status}` }, state),
+          email?.status === 'failed' && h('span', { class: 'sub' }, email.error)),
+        account.emailMode !== 'preview' && send);
+    }
+
+    const dialog = openDialog(h('div', { class: 'slip' },
+      h('div', { class: 'slip-head' }, h('h2', {}, order.retailer_name), h('p', { class: 'serial' }, String(order.number))),
+      h('p', { class: 'slip-meta' }, `${formatDate(order.created_at)}, ${formatTime(order.created_at)}`),
+      (order.retailer_phone || order.retailer_address) && h('p', {}, [order.retailer_phone, order.retailer_address].filter(Boolean).join(', ')),
+      slipLines(order.items),
+      h('p', { class: 'slip-total' }, `${plural(order.items.length, 'product')}, total quantity ${order.items.reduce((sum, i) => sum + i.qty, 0).toLocaleString('en-IN')}`),
+      order.note && h('p', { class: 'slip-note' }, order.note),
+      h('ul', { class: 'mail-list' }, mailLine('order', 'Email to you'), mailLine('copy', 'Copy to retailer')),
+      error,
+      h('div', { class: 'actions' },
+        h('button', { class: 'button primary', type: 'button', onclick: () => dialog.close() }, 'Close'))), `Order ${order.number}`);
+  }
+
+  function draw(page, append) {
+    const rows = page.orders.map(orderRow);
+    if (append) list.append(...rows); else list.replaceChildren(...rows);
+    more.hidden = !page.more;
+    empty.hidden = list.children.length > 0;
+    grid.hidden = !empty.hidden;
+    empty.textContent = Object.values(filters).some(Boolean)
+      ? 'No orders match these filters.'
+      : 'No orders yet. Add your products and retailers, then send each retailer their sign-in details.';
+  }
+
+  async function load(before) {
+    const turn = ++latest;
+    const page = await api(`/admin/orders?${query({ before })}`);
+    if (turn === latest) draw(page, Boolean(before)); // Ignore replies to filters that have since changed.
+  }
+
+  const filter = (key, label, control) => {
+    control.id = `filter-${key}`;
+    control.addEventListener('change', () => {
+      filters[key] = control.value;
+      csv.href = `/api/admin/orders.csv?${query()}`;
+      load().catch(handleError);
+    });
+    return field(label, control);
+  };
+
+  const grid = table(['Order', 'Placed', 'Retailer and items', 'Email', 'Status'], []);
+  grid.querySelector('tbody').replaceWith(list);
+  layout('orders',
+    h('div', { class: 'page-head' }, h('h1', {}, 'Orders'), h('div', { class: 'actions' }, csv)),
+    account.emailMode === 'preview' && h('p', { class: 'notice warning' }, 'Emails aren’t being sent yet. You can read each one on the ', h('a', { href: '#emails' }, 'Emails page'), ', and turn sending on in ', h('a', { href: '#settings' }, 'Settings'), '.'),
+    h('div', { class: 'filters' },
+      filter('from', 'From', h('input', { type: 'date', value: filters.from })),
+      filter('to', 'To', h('input', { type: 'date', value: filters.to })),
+      filter('retailer', 'Retailer', h('select', { value: filters.retailer }, option('', 'All retailers'), retailers.map((r) => option(String(r.id), r.name)))),
+      filter('status', 'Status', h('select', { value: filters.status }, option('', 'Any status'), Object.entries(STATUS).map(([v, l]) => option(v, l)))),
+      filter('email', 'Email', h('select', { value: filters.email }, option('', 'Any'), option('failed', 'Failed')))),
+    grid, empty, more);
+  draw(first, false);
+}
+
+// ---- Emails ----
+
+async function showEmails() {
+  const first = await api('/admin/emails');
+  const list = h('tbody');
+  const more = h('button', { class: 'button more', type: 'button', onclick: () => busy(more, async () =>
+    draw(await api(`/admin/emails?before=${list.lastElementChild.dataset.id}`))) }, 'Show older emails');
+
+  function open(email) {
+    const line = (label, value) => [h('dt', {}, label), h('dd', {}, value)];
+    const dialog = openDialog(h('div', { class: 'sheet' },
+      h('h2', {}, email.subject),
+      h('dl', { class: 'envelope' },
+        line('From', email.from || 'Not set'),
+        line('To', email.to.join(', ') || 'Not set'),
+        line('Replies go to', email.replyTo.join(', ') || 'The sender'),
+        line('Status', MAIL[email.status] + (email.error ? `. ${email.error}` : ''))),
+      h('iframe', { class: 'message', sandbox: '', title: 'Message', src: `/api/admin/emails/${email.id}/message` }),
+      h('div', { class: 'actions' }, h('button', { class: 'button primary', type: 'button', onclick: () => dialog.close() }, 'Close'))), email.subject);
+    dialog.classList.add('wide-dialog');
+  }
+
+  function draw(page) {
+    list.append(...page.emails.map((email) => {
+      const row = h('tr', {},
+        h('td', { class: 'wide' }, h('button', { class: 'text-button subject', type: 'button', onclick: () => open(email) }, email.subject)),
+        h('td', { class: 'wide' }, email.to.join(', ') || 'No address set', h('span', { class: 'sub' }, email.kind === 'copy' ? 'Copy to retailer' : 'Order to you')),
+        h('td', { class: 'nowrap' }, formatDate(email.created_at), h('span', { class: 'sub' }, formatTime(email.created_at))),
+        h('td', {}, mailBadge(email.status)));
+      row.dataset.id = email.id;
+      return row;
+    }));
+    more.hidden = !page.more;
+  }
+
+  const grid = table(['Subject', 'To', 'Order placed', 'Status'], []);
+  grid.querySelector('tbody').replaceWith(list);
+  draw(first);
+  layout('emails',
+    h('div', { class: 'page-head' }, h('h1', {}, 'Emails')),
+    account.emailMode === 'preview' && h('p', { class: 'notice warning' }, 'Nothing is being sent yet. These are the emails the portal would send. After you turn sending on in ', h('a', { href: '#settings' }, 'Settings'), ', new orders are emailed automatically. The ones saved before then are not sent unless you open the order and send them.'),
+    first.emails.length ? [grid, more] : h('p', { class: 'empty' }, 'No emails yet. Each order adds one to you, and a copy to the retailer if they have an email address.'));
+}
+
+// ---- Daily totals ----
+
+function shiftDay(date, days) {
+  const [year, month, day] = date.split('-').map(Number);
+  return new Date(Date.UTC(year, month - 1, day + days)).toISOString().slice(0, 10);
+}
+
+async function showTotals() {
+  totalsDate ||= account.today;
+  const totals = await api(`/admin/totals?date=${totalsDate}`);
+  const go = (date) => { totalsDate = date; route(); };
+  const step = (days, label) => h('button', { class: 'button', type: 'button', onclick: () => go(shiftDay(totalsDate, days)) }, label);
+  const picker = h('input', { type: 'date', value: totalsDate, 'aria-label': 'Day', onchange: () => { if (picker.value) go(picker.value); } });
+
+  layout('totals',
+    h('div', { class: 'page-head' }, h('h1', {}, 'Daily totals'),
+      h('div', { class: 'actions day-picker' }, step(-1, 'Previous day'), picker, step(1, 'Next day'),
+        totalsDate !== account.today && h('button', { class: 'text-button', type: 'button', onclick: () => go(account.today) }, 'Today'))),
+    totals.products.length ? [
+      h('p', { class: 'summary' }, `${plural(totals.orders, 'order')} from ${plural(totals.retailers, 'retailer')} on ${formatDate(`${totalsDate}T12:00:00`)}. Orders marked ${STATUS.cancelled} aren’t counted.`),
+      table(['Product', 'Total', 'Ordered by'], totals.products.map((p) => h('tr', {},
+        h('td', {}, h('b', {}, p.name), h('span', { class: 'sub code' }, p.sku)),
+        h('td', { class: 'nowrap total' }, h('b', {}, p.qty.toLocaleString('en-IN')), p.unit && ` ${p.unit}`),
+        h('td', { class: 'wide' }, h('ul', { class: 'buyers' }, p.retailers.map((r) => h('li', {}, `${r.name} `, h('b', {}, r.qty.toLocaleString('en-IN'))))))))),
+    ] : h('p', { class: 'empty' }, `No orders on ${formatDate(`${totalsDate}T12:00:00`)}.`));
+}
+
+// ---- Products ----
+
+async function showProducts() {
+  const { products } = await api('/admin/products');
+  const categories = [...new Set(products.map((p) => p.category).filter(Boolean))];
+
+  function edit(product) {
+    formDialog({
+      title: product ? 'Edit product' : 'Add product',
+      action: product ? 'Save changes' : 'Add product',
+      fields: [
+        field('SKU code', input('sku', product?.sku, { required: true, maxlength: 40 })),
+        field('Product name', input('name', product?.name, { required: true, maxlength: 120 })),
+        field('Category', input('category', product?.category, { maxlength: 60, list: 'categories' }), 'Products are grouped by category on the order page.'),
+        h('datalist', { id: 'categories' }, categories.map((c) => h('option', { value: c }))),
+        field('Unit', input('unit', product?.unit, { maxlength: 30 }), 'For example pcs, pack, box of 12 or litre.'),
+      ],
+      save: async (values) => {
+        await api(product ? `/admin/products/${product.id}` : '/admin/products', { method: product ? 'PUT' : 'POST', body: values });
+        return () => toast(product ? 'Changes saved.' : `${values.name} added.`);
+      },
+      remove: product && (() => confirmDelete([product])),
+    });
+  }
+
+  const bulk = (action, list) => api('/admin/products/bulk', { method: 'POST', body: { action, ids: list.map((p) => p.id) } });
+
+  function confirmDelete(list) {
+    const what = list.length === 1 ? list[0].name : plural(list.length, 'product');
+    formDialog({
+      title: `Delete ${what}?`,
+      action: 'Delete',
+      danger: true,
+      fields: [h('p', {}, 'Past orders keep their details, but this can’t be undone. To stop orders for a while, make ' + (list.length === 1 ? 'it' : 'them') + ' inactive instead.')],
+      save: async () => { await bulk('delete', list); return () => toast(`${what} deleted.`); },
+    });
+  }
+
+  const importList = () => importDialog({
+    title: 'Import products',
+    intro: 'Copy your rows from Excel or Google Sheets and paste them here. The first row needs the headings SKU, Name, Category and Unit. SKUs that already exist are updated. To change many products at once, including their SKU codes, download your products, edit that file (type new codes under New SKU) and import it here.',
+    placeholder: 'SKU, Name, Category, Unit\nCAKE01, Cake, Bakery, pcs',
+    save: async (pasted) => {
+      const { count } = await api('/admin/products/import', { method: 'POST', body: { table: pasted } });
+      return () => toast(`${plural(count, 'product')} imported.`);
+    },
+  });
+
+  function activeSwitch(product, row) {
+    const label = h('span');
+    const button = h('button', { class: 'switch', type: 'button', role: 'switch', 'aria-label': `${product.name} can be ordered`,
+      onclick: () => busy(button, async () => {
+        await bulk(product.active ? 'deactivate' : 'activate', [product]);
+        product.active = !product.active;
+        draw();
+      }) }, label);
+    function draw() {
+      button.setAttribute('aria-checked', String(Boolean(product.active)));
+      label.textContent = product.active ? 'Active' : 'Inactive';
+      row.classList.toggle('off', !product.active);
+      const active = products.filter((p) => p.active).length;
+      count.textContent = `Retailers can order ${active.toLocaleString('en-IN')} of ${plural(products.length, 'product')}.`;
+    }
+    draw();
+    return button;
+  }
+
+  const count = h('p', { class: 'summary' });
+  // Ticked products can be switched or deleted together.
+  const boxes = new Map();
+  const ticked = () => products.filter((p) => boxes.get(p).checked);
+  const all = h('input', { type: 'checkbox', onchange: () => {
+    for (const [, box] of boxes) if (!box.closest('tr').hidden) box.checked = all.checked;
+    drawTicked();
+  } });
+  const tickedCount = h('span');
+  const bulkButton = (label, run, danger) => {
+    const button = h('button', { class: `button${danger ? ' danger' : ''}`, type: 'button', onclick: () => busy(button, async () => run(ticked())) }, label);
+    return button;
+  };
+  const switchAll = (action, word) => async (list) => {
+    await bulk(action, list);
+    await route();
+    toast(`${plural(list.length, 'product')} made ${word}.`);
+  };
+  const tickedActions = h('div', { class: 'actions' },
+    bulkButton('Make active', switchAll('activate', 'active')),
+    bulkButton('Make inactive', switchAll('deactivate', 'inactive')),
+    bulkButton('Delete', confirmDelete, true));
+
+  function drawTicked() {
+    // A product hidden by the search is never changed without being seen.
+    for (const [, box] of boxes) if (box.closest('tr').hidden) box.checked = false;
+    const shown = [...boxes.values()].filter((box) => !box.closest('tr').hidden).length;
+    const count = ticked().length;
+    all.checked = count > 0 && count === shown;
+    all.indeterminate = count > 0 && count < shown;
+    tickedCount.textContent = count ? `${count.toLocaleString('en-IN')} selected` : 'Select all';
+    tickedActions.hidden = !count;
+  }
+
+  const rows = products.map((p) => {
+    const box = h('input', { type: 'checkbox', onchange: drawTicked });
+    boxes.set(p, box);
+    const row = h('tr', {},
+      h('td', { class: 'wide' }, h('label', { class: 'check' }, box, h('b', {}, p.name))),
+      h('td', { class: 'code' }, p.sku),
+      h('td', {}, p.category),
+      h('td', {}, p.unit));
+    row.append(
+      h('td', {}, activeSwitch(p, row)),
+      h('td', { class: 'last' }, h('button', { class: 'text-button', type: 'button', 'aria-label': `Edit ${p.name}`, onclick: () => edit(p) }, 'Edit')));
+    row.dataset.search = `${p.name} ${p.sku} ${p.category}`.toLowerCase();
+    return row;
+  });
+
+  drawTicked();
+  layout('products',
+    h('div', { class: 'page-head' }, h('h1', {}, 'Products'), h('div', { class: 'actions' },
+      products.length > 0 && h('a', { class: 'button', href: '/api/admin/products.csv', download: 'products.csv' }, 'Download products'),
+      h('button', { class: 'button', type: 'button', onclick: importList }, 'Import products'),
+      h('button', { class: 'button primary', type: 'button', onclick: () => edit() }, 'Add product'))),
+    products.length
+      ? [count, searchBox('Search products', rows, drawTicked), h('div', { class: 'bulk' }, h('label', { class: 'check' }, all, tickedCount), tickedActions), table(['Product', 'SKU code', 'Category', 'Unit', 'Ordering', ''], rows)]
+      : h('p', { class: 'empty' }, 'No products yet. Add them one at a time, or import your whole list from Excel.'));
+}
+
+// ---- Retailers ----
+
+function shareDetails({ name, username, password }) {
+  const details = `${businessName}: place your orders here\n${location.origin}\nUsername: ${username}\nPassword: ${password}`;
+  const dialog = openDialog(h('div', { class: 'sheet' },
+    h('h2', {}, `Sign-in details for ${name}`),
+    h('p', {}, 'Send these to the retailer now. For safety the password isn’t shown again, but you can set a new one at any time.'),
+    h('p', { class: 'details' }, details),
+    h('div', { class: 'actions' },
+      h('button', { class: 'button', type: 'button', onclick: () => dialog.close() }, 'Close'), copyButton('Copy details', details))), 'Sign-in details');
+}
+
+/** The usernames and passwords from an import, in a form that pastes back into Excel. */
+function shareImported(credentials) {
+  const sheet = [['Retailer', 'Username', 'Password'], ...credentials.map((c) => [c.name, c.username, c.password])];
+  const dialog = openDialog(h('div', { class: 'sheet' },
+    h('h2', {}, `Passwords for ${plural(credentials.length, 'retailer')}`),
+    h('p', {}, 'Copy this list now and paste it into Excel. For safety the passwords aren’t shown again, but you can set new ones at any time.'),
+    h('div', { class: 'scroll', tabindex: 0, role: 'group', 'aria-label': 'Passwords' },
+      h('table', { class: 'plain' }, sheet.map((row, index) => h('tr', {}, row.map((cell) => h(index ? 'td' : 'th', {}, cell)))))),
+    h('div', { class: 'actions' },
+      h('button', { class: 'button', type: 'button', onclick: () => dialog.close() }, 'Close'),
+      copyButton('Copy list', sheet.map((row) => row.join('\t')).join('\n')))), 'Passwords');
+}
+
+async function showRetailers() {
+  const { retailers } = await api('/admin/retailers');
+
+  function edit(retailer) {
+    const password = input('password', retailer ? '' : randomPassword(), { required: !retailer, minlength: 6, maxlength: 80, autocapitalize: 'none', spellcheck: 'false' });
+    const form = formDialog({
+      title: retailer ? 'Edit retailer' : 'Add retailer',
+      action: retailer ? 'Save changes' : 'Add retailer',
+      fields: [
+        field('Retailer name', input('name', retailer?.name, { required: true, maxlength: 120 })),
+        field('Username', input('username', retailer?.username, { required: true, maxlength: 80, autocapitalize: 'none', spellcheck: 'false' }), 'They sign in with this. No spaces.'),
+        field(retailer ? 'New password' : 'Password', password, retailer
+          ? 'Leave empty to keep the current password. A new one signs them out everywhere.' : 'At least 6 characters.'),
+        field('Email (optional)', input('email', retailer?.email, { type: 'email', maxlength: 200 }), 'They get a copy of each order here, and you can reply to their orders.'),
+        field('Phone (optional)', input('phone', retailer?.phone, { type: 'tel', maxlength: 40 })),
+        field('Address (optional)', h('textarea', { id: 'f-address', name: 'address', rows: 2, maxlength: 300, value: retailer?.address })),
+        retailer && checkbox('active', 'Allowed to sign in and order', retailer.active === 1),
+      ],
+      save: async (values) => {
+        await api(retailer ? `/admin/retailers/${retailer.id}` : '/admin/retailers', { method: retailer ? 'PUT' : 'POST', body: values });
+        return () => (values.password ? shareDetails(values) : toast('Changes saved.'));
+      },
+      remove: retailer && (() => formDialog({
+        title: `Delete ${retailer.name}?`,
+        action: 'Delete',
+        danger: true,
+        fields: [h('p', {}, 'They’re signed out and can’t order any more. Their past orders stay. This can’t be undone.')],
+        save: async () => {
+          await api(`/admin/retailers/${retailer.id}`, { method: 'DELETE' });
+          return () => toast(`${retailer.name} deleted.`);
+        },
+      })),
+    });
+    const make = h('button', { class: 'button', type: 'button', onclick: () => { password.value = randomPassword(); } }, 'Generate');
+    const holder = h('div', { class: 'joined' });
+    password.replaceWith(holder);
+    holder.append(password, make);
+
+    if (!retailer) { // Suggest a username from the name until someone types their own.
+      const { name, username } = form.elements;
+      let own = false;
+      username.addEventListener('input', () => { own = username.value !== ''; });
+      name.addEventListener('input', () => {
+        if (!own) username.value = name.value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+      });
+    }
+  }
+
+  const importList = () => importDialog({
+    title: 'Import retailers',
+    intro: 'Copy your rows from Excel or Google Sheets and paste them here, up to 200 at a time. The first row needs the headings Name, Username, Password, Email, Phone and Address. Leave a password empty and one is created. Usernames that already exist are updated. A long list can take a few minutes, so keep this page open.',
+    placeholder: 'Name, Username, Password, Email, Phone, Address\nSharma Stores, sharma, , sharma@example.com, 98200 00000, Andheri',
+    save: async (pasted) => {
+      // Scrambling 200 passwords can take minutes on a small server, and this reply is the only time they're shown.
+      const { count, credentials } = await api('/admin/retailers/import', { method: 'POST', body: { table: pasted }, timeout: 300_000 });
+      return () => {
+        toast(`${plural(count, 'retailer')} imported.`);
+        if (credentials.length) shareImported(credentials);
+      };
+    },
+  });
+
+  const rows = retailers.map((r) => {
+    const row = h('tr', { class: !r.active && 'off' },
+      h('td', { class: 'wide' }, h('b', {}, r.name), r.address && h('span', { class: 'sub' }, r.address)),
+      h('td', {}, r.username),
+      h('td', { class: 'wide' }, r.email, r.phone && h('span', { class: 'sub' }, r.phone)),
+      h('td', {}, r.active ? badge('success', 'Can order') : badge('failed', 'Blocked')),
+      h('td', { class: 'last' }, h('button', { class: 'text-button', type: 'button', 'aria-label': `Edit ${r.name}`, onclick: () => edit(r) }, 'Edit')));
+    row.dataset.search = `${r.name} ${r.username} ${r.email} ${r.phone} ${r.address}`.toLowerCase();
+    return row;
+  });
+
+  layout('retailers',
+    h('div', { class: 'page-head' }, h('h1', {}, 'Retailers'), h('div', { class: 'actions' },
+      retailers.length > 0 && h('a', { class: 'button', href: '/api/admin/retailers.csv', download: 'retailers.csv' }, 'Download retailers'),
+      h('button', { class: 'button', type: 'button', onclick: importList }, 'Import retailers'),
+      h('button', { class: 'button primary', type: 'button', onclick: () => edit() }, 'Add retailer'))),
+    retailers.length
+      ? [searchBox('Search retailers', rows), table(['Retailer', 'Username', 'Contact', 'Access', ''], rows)]
+      : h('p', { class: 'empty' }, 'No retailers yet. Add them one at a time, or import your list from Excel. Each one gets a username and password.'));
+}
+
+// ---- Settings ----
+
+async function showSettings() {
+  let { settings } = await api('/admin/settings');
+
+  async function put(body) {
+    ({ settings } = await api('/admin/settings', { method: 'PUT', body }));
+    ({ businessName } = settings);
+    document.title = `Admin, ${businessName}`;
+    root.querySelector('.brand img').alt = businessName;
+    setStatuses(settings.statuses);
+    await refreshAccount();
+  }
+
+  /** One part of the page. Each saves by itself, so nothing typed in another part is lost. */
+  function part(title, intro, { fields, action = 'Save changes', done = 'Changes saved.', save = put }) {
+    const section = h('section', { class: 'settings-part' });
+    function draw() {
+      const error = h('p', { class: 'error', role: 'alert' });
+      const button = h('button', { class: 'button primary', type: 'submit' }, action);
+      const form = h('form', { onsubmit: (event) => {
+        event.preventDefault();
+        busy(button, async () => {
+          await save(Object.fromEntries(new FormData(form)), form);
+          draw().focus();
+          toast(done);
+        }, error);
+      } }, fields(), error, h('div', { class: 'actions' }, button));
+      section.replaceChildren(h('div', {}, h('h2', {}, title), h('p', { class: 'hint' }, intro)), form);
+      return button;
+    }
+    draw();
+    return section;
+  }
+
+  const number = (name, value, max) => input(name, value, { type: 'number', required: true, min: 1, max, inputmode: 'numeric' });
+  const secret = (name, label, hint) => [
+    field(label, input(name, '', { type: 'password', autocomplete: 'new-password', maxlength: 200, placeholder: settings.saved[name] ? 'Saved. Type a new one to replace it.' : '' }), hint),
+    settings.saved[name] && checkbox(`remove-${name}`, 'Delete the saved one', false),
+  ];
+
+  const business = part('Business', 'The name is used in emails and the browser tab. The message is on the retailers’ sign-in page.', {
+    fields() {
+      const zones = new Set([settings.timeZone, ...Intl.supportedValuesOf('timeZone')]);
+      return [
+        field('Business name', input('businessName', settings.businessName, { required: true, maxlength: 60 })),
+        field('Sign-in message', input('signInMessage', settings.signInMessage, { required: true, maxlength: 200 })),
+        field('Time zone', h('select', { id: 'f-timeZone', name: 'timeZone', value: settings.timeZone }, [...zones].sort().map((zone) => option(zone, zone.replaceAll('_', ' ')))),
+          'Decides the date on orders and daily totals.'),
+      ];
+    },
+  });
+
+  const email = part('Sending email', 'Where orders are emailed, and how. While sending is off, the Emails page shows what would go out.', {
+    fields() {
+      const groups = {
+        off: h('div'),
+        resend: h('div', { class: 'group-fields' }, secret('resendKey', 'Resend API key', 'From resend.com, under API keys. Verify your domain there first.')),
+        smtp: h('div', { class: 'group-fields' },
+          field('Mail server', input('smtpHost', settings.smtpHost, { maxlength: 200, placeholder: 'smtp.gmail.com' })),
+          field('Port', number('smtpPort', settings.smtpPort, 65535), 'Usually 465 or 587.'),
+          field('Mailbox username', input('smtpUser', settings.smtpUser, { maxlength: 200 })),
+          secret('smtpPassword', 'Mailbox password', 'Google accounts need an App Password.')),
+      };
+      const service = h('select', { id: 'f-emailService', name: 'emailService', value: settings.emailService, onchange: show },
+        option('off', 'Off'), option('resend', 'Resend'), option('smtp', 'My own mailbox (SMTP)'));
+      function show() { for (const [key, group] of Object.entries(groups)) group.hidden = key !== service.value; }
+      show();
+      return [
+        field('Send orders to', input('orderEmailTo', settings.orderEmailTo, { maxlength: 500 }), 'Separate several addresses with commas.'),
+        field('Send from', input('emailFrom', settings.emailFrom, { maxlength: 200 })),
+        field('Send with', service), Object.values(groups),
+      ];
+    },
+    async save(values) {
+      const remove = ['resendKey', 'smtpPassword'].filter((name) => values[`remove-${name}`]);
+      await put({ ...values, remove });
+    },
+  });
+
+  const wording = part('Email wording', 'You can use {number}, {retailer}, {date} and {business}. They’re filled in for each order.', {
+    fields: () => [
+      field('Subject of the order email', input('orderSubject', settings.orderSubject, { required: true, maxlength: 150 })),
+      field('Subject of the retailer’s copy', input('copySubject', settings.copySubject, { required: true, maxlength: 150 })),
+      field('Message in the retailer’s copy', h('textarea', { id: 'f-copyMessage', name: 'copyMessage', rows: 3, required: true, maxlength: 1000, value: settings.copyMessage })),
+    ],
+  });
+
+  const orders = part('Orders', 'Numbering, limits and the steps an order goes through.', {
+    fields() {
+      const steps = h('ol', { class: 'steps' });
+      const step = ({ key = '', label = '' }) => {
+        const fixed = { new: 'Every order starts here.', cancelled: 'Left out of daily totals.' }[key];
+        const row = h('li', {},
+          h('input', { value: label, required: true, maxlength: 30, 'aria-label': 'Step name', autocomplete: 'off' }),
+          fixed ? h('span', { class: 'hint' }, fixed)
+            : h('button', { class: 'text-button', type: 'button', 'aria-label': `Remove ${label || 'step'}`, onclick: () => row.remove() }, 'Remove'));
+        row.dataset.key = key;
+        return row;
+      };
+      steps.append(...settings.statuses.map(step));
+      const add = h('button', { class: 'button', type: 'button', onclick: () => {
+        const row = step({});
+        steps.lastElementChild.before(row);
+        row.querySelector('input').focus();
+      } }, 'Add step');
+      return [
+        field('Next order number', number('nextOrderNumber', settings.nextOrderNumber, 1_000_000_000), 'Numbers go up by one from here. They can’t go back, so no two orders share a number.'),
+        field('Largest quantity of one product', number('maxQuantity', settings.maxQuantity, 1_000_000)),
+        h('div', { class: 'field', role: 'group', 'aria-label': 'Order steps' }, h('b', {}, 'Order steps'), steps, h('div', {}, add)),
+      ];
+    },
+    async save({ nextOrderNumber, maxQuantity }, form) {
+      const statuses = [...form.querySelectorAll('.steps li')].map((row) => ({ key: row.dataset.key, label: row.querySelector('input').value }));
+      // Sent only if changed, because an order placed meanwhile would already have used it.
+      await put({ maxQuantity, statuses, ...(Number(nextOrderNumber) === settings.nextOrderNumber ? {} : { nextOrderNumber }) });
+    },
+  });
+
+  const signIn = part('Staying signed in', 'How long before someone has to type their password again. Applies from their next sign-in.', {
+    fields: () => [
+      field('Days for retailers', number('retailerDays', settings.retailerDays, 365)),
+      field('Days for you', number('adminDays', settings.adminDays, 365)),
+    ],
+  });
+
+  const password = part('Admin password', 'Changing it signs out every other browser that’s using the admin area.', {
+    action: 'Change password',
+    done: 'Password changed.',
+    fields() {
+      const box = (name, label, autocomplete, hint) =>
+        field(label, h('input', { id: `f-${name}`, name, type: 'password', required: true, maxlength: 200, autocomplete }), hint);
+      return [
+        box('current', 'Current password', 'current-password'),
+        box('next', 'New password', 'new-password', 'At least 10 characters.'),
+        box('repeat', 'Repeat the new password', 'new-password'),
+      ];
+    },
+    async save({ current, next, repeat }) {
+      if (next !== repeat) throw new ApiError(400, { error: 'The two new passwords don’t match.' });
+      await api('/admin/password', { method: 'POST', body: { current, next } });
+    },
+  });
+
+  layout('settings', h('div', { class: 'page-head' }, h('h1', {}, 'Settings')), business, email, wording, orders, signIn, password);
+}
+
+// ---- Start ----
+
+function handleError(error) {
+  if (error.status === 401) return showSignIn();
+  layout('', h('p', { class: 'error' }, error.message),
+    h('button', { class: 'button more', type: 'button', onclick: () => location.reload() }, 'Try again'));
+}
+
+async function route() {
+  try {
+    await refreshAccount();
+    await ({ '#totals': showTotals, '#products': showProducts, '#retailers': showRetailers, '#emails': showEmails, '#settings': showSettings }[location.hash] ?? showOrders)();
+  } catch (error) {
+    handleError(error);
+  }
+}
+
+window.addEventListener('hashchange', async () => {
+  for (const dialog of document.querySelectorAll('dialog')) dialog.close();
+  await route();
+  window.scrollTo(0, 0);
+});
+try {
+  const [config, state] = await Promise.all([api('/config'), api('/admin/setup')]);
+  setup = state;
+  ({ businessName } = config);
+  setStatuses(config.statuses);
+  document.title = businessName ? `Admin, ${businessName}` : 'Admin';
+  if (setup.needed) showSetup(); else await route();
+} catch (error) {
+  handleError(error);
+}

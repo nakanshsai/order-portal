@@ -1,0 +1,178 @@
+import { randomBytes } from 'node:crypto';
+import { emailAddress, HttpError, text, whole } from './http.js';
+
+/** What a new portal starts with. The admin can change every one of these on the Settings page. */
+const START = {
+  businessName: '',
+  timeZone: 'UTC',
+  signInMessage: 'Sign in with your username and password to place an order.',
+
+  emailService: 'off',
+  orderEmailTo: '',
+  emailFrom: '',
+  resendKey: '',
+  smtpHost: '',
+  smtpPort: 465,
+  smtpUser: '',
+  smtpPassword: '',
+
+  orderSubject: 'Order {number} from {retailer}, {date}',
+  copySubject: 'Your {business} order {number}, {date}',
+  copyMessage: 'We’ve received this order from {retailer}. To change it, reply to this email.',
+
+  orderNumberFrom: 1001,
+  maxQuantity: 9999,
+  // New orders start at "new", and "cancelled" orders are left out of the totals, so those
+  // two always exist. Everything can be renamed, and other steps can be added or removed.
+  statuses: [
+    { key: 'new', label: 'New' },
+    { key: 'confirmed', label: 'Confirmed' },
+    { key: 'delivered', label: 'Delivered' },
+    { key: 'cancelled', label: 'Cancelled' },
+  ],
+
+  retailerDays: 60,
+  adminDays: 14,
+};
+
+/** Never sent back to the browser. */
+const SECRETS = ['resendKey', 'smtpPassword'];
+const PLACEHOLDERS = ['number', 'retailer', 'date', 'business'];
+
+/** Puts an order's details into wording such as "Order {number} from {retailer}". */
+export const fill = (wording, details) => wording.replace(/\{(\w+)\}/g, (match, name) => details[name] ?? match);
+
+export const splitAddresses = (list) => list.split(',').map((part) => part.trim()).filter(Boolean);
+
+const wording = (label, options) => (value) => {
+  const clean = text(value, label, { max: 150, required: true, ...options });
+  const unknown = [...clean.matchAll(/\{(\w*)\}/g)].find(([, name]) => !PLACEHOLDERS.includes(name));
+  if (unknown) {
+    throw new HttpError(400, `${label} can’t use ${unknown[0]}. Use ${PLACEHOLDERS.map((name) => `{${name}}`).join(', ')}.`);
+  }
+  return clean;
+};
+
+const CHECKS = {
+  businessName: (value) => text(value, 'Business name', { max: 60, required: true }),
+  timeZone(value) {
+    try {
+      return new Intl.DateTimeFormat('en', { timeZone: text(value, 'Time zone', { required: true }) }) && value;
+    } catch (error) {
+      throw error instanceof HttpError ? error : new HttpError(400, 'Choose a time zone from the list.');
+    }
+  },
+  signInMessage: (value) => text(value, 'Sign-in message', { max: 200, required: true }),
+
+  emailService(value) {
+    if (!['off', 'resend', 'smtp'].includes(value)) throw new HttpError(400, 'Choose how to send emails.');
+    return value;
+  },
+  orderEmailTo: (value) =>
+    splitAddresses(text(value, 'Send orders to', { max: 500 })).map((address) => emailAddress(address)).join(', '),
+  emailFrom(value) {
+    const clean = text(value, 'Send from', { max: 200 });
+    const named = /^([^<>"]*)<([^<>]*)>$/.exec(clean); // For example: BrandBridge <orders@example.com>
+    if (clean) emailAddress((named ? named[2] : clean).trim());
+    return clean;
+  },
+  resendKey: (value) => text(value, 'Resend API key', { max: 200 }),
+  smtpHost: (value) => text(value, 'Mail server', { max: 200 }),
+  smtpPort: (value) => whole(value, 'Port', { min: 1, max: 65535 }),
+  smtpUser: (value) => text(value, 'Mailbox username', { max: 200 }),
+  smtpPassword: (value) => text(value, 'Mailbox password', { max: 200 }),
+
+  orderSubject: wording('Subject of the order email'),
+  copySubject: wording('Subject of the retailer’s copy'),
+  copyMessage: wording('Message in the retailer’s copy', { max: 1000, multiline: true }),
+
+  maxQuantity: (value) => whole(value, 'Largest quantity', { min: 1, max: 1_000_000 }),
+  retailerDays: (value) => whole(value, 'Days retailers stay signed in', { min: 1, max: 365 }),
+  adminDays: (value) => whole(value, 'Days you stay signed in', { min: 1, max: 365 }),
+};
+
+export async function openSettings(db) {
+  const saved = await db.all('SELECT key, value FROM settings');
+  let values = { ...START };
+  for (const { key, value } of saved) if (key in START) values[key] = JSON.parse(value);
+
+  const lastNumber = async () => (await db.get('SELECT COALESCE(MAX(number), 0) AS last FROM orders')).last;
+
+  async function checkStatuses(list) {
+    if (!Array.isArray(list) || list.length > 12) throw new HttpError(400, 'Use at most 12 order steps.');
+    const known = new Set(values.statuses.map((status) => status.key));
+    const statuses = list.map((status) => ({
+      key: known.has(status?.key) ? status.key : `step-${randomBytes(4).toString('hex')}`,
+      label: text(status?.label, 'Each order step', { max: 30, required: true }),
+    }));
+    const keys = statuses.map((status) => status.key);
+    if (keys[0] !== 'new' || keys.at(-1) !== 'cancelled' || new Set(keys).size !== keys.length) {
+      throw new HttpError(400, 'Reload the page and try again.');
+    }
+    if (new Set(statuses.map((status) => status.label.toLowerCase())).size !== statuses.length) {
+      throw new HttpError(400, 'Give each order step a different name.');
+    }
+    const used = await db.all('SELECT status, COUNT(*) AS count FROM orders GROUP BY status');
+    const missing = used.find(({ status }) => !keys.includes(status));
+    if (missing) {
+      const { label } = values.statuses.find((status) => status.key === missing.status) ?? { label: missing.status };
+      throw new HttpError(409, `${missing.count} ${missing.count === 1 ? 'order is' : 'orders are'} marked ${label}. Change ${missing.count === 1 ? 'its' : 'their'} status first, or rename the step instead.`);
+    }
+    return statuses;
+  }
+
+  /** Checks only the settings that were sent, so each part of the page saves on its own. */
+  async function check(body) {
+    const changes = {};
+    for (const [key, read] of Object.entries(CHECKS)) {
+      if (body[key] === undefined) continue;
+      const value = read(body[key]);
+      if (SECRETS.includes(key) && !value) continue; // Left empty: keep the saved one.
+      changes[key] = value;
+    }
+    for (const key of SECRETS) if (body.remove?.includes?.(key)) changes[key] = '';
+    if (body.statuses !== undefined) changes.statuses = await checkStatuses(body.statuses);
+    if (body.nextOrderNumber !== undefined) {
+      const last = await lastNumber();
+      const next = whole(body.nextOrderNumber, 'Next order number', { min: 1, max: 1_000_000_000 });
+      if (next <= last) throw new HttpError(400, `Next order number must be higher than ${last}, the last one used.`);
+      changes.orderNumberFrom = next;
+    }
+
+    const after = { ...values, ...changes };
+    if (after.emailService !== 'off') {
+      const missing = [
+        [after.orderEmailTo, 'the address orders go to'],
+        [after.emailFrom, 'the address emails come from'],
+        after.emailService === 'resend' ? [after.resendKey, 'the Resend API key'] : [after.smtpHost, 'the mail server'],
+      ].find(([value]) => !value);
+      if (missing) throw new HttpError(400, `Add ${missing[1]}, or set sending to off.`);
+    }
+    return changes;
+  }
+
+  async function save(changes) {
+    if (!Object.keys(changes).length) return;
+    await db.batch(Object.entries(changes).map(([key, value]) => ({
+      sql: 'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value',
+      args: [key, JSON.stringify(value)],
+    })));
+    values = { ...values, ...changes };
+  }
+
+  return {
+    get values() { return values; },
+    check,
+    save,
+    /** Everything for the Settings page. Keys and passwords are reported only as saved or not. */
+    async view() {
+      const { orderNumberFrom, ...rest } = values;
+      const view = { ...rest, nextOrderNumber: Math.max(orderNumberFrom, (await lastNumber()) + 1), saved: {} };
+      for (const key of SECRETS) {
+        view.saved[key] = Boolean(view[key]);
+        delete view[key];
+      }
+      return view;
+    },
+  };
+}

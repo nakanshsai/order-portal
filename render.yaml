@@ -1,0 +1,16 @@
+# Render reads this file to set the portal up. The two database values are typed into
+# Render's own form. Everything else is changed in the portal, under Settings.
+services:
+  - type: web
+    name: order-portal
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_AUTH_TOKEN
+        sync: false

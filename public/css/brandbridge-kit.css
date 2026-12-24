@@ -1,0 +1,173 @@
+/* BrandBridge KIT-v1.8 tokens, copied unchanged from the kit. To move to a newer kit, replace this file. */
+
+/* ============================================================
+   BrandBridge — Color tokens — v1.4
+   Brand green (#78C040) + warm-charcoal ink (#282828) + a
+   deliberately distinct semantic set so a live *cycle* never
+   reads the same as an approved *store*.
+   v1.4: --bb-focus-ring re-pointed green-400→green-700 (ratified
+   30 Jul, ≥3:1 on all 7 kit surfaces) · --bb-disabled-bg/-text
+   added explicitly (ratified 30 Jul, ≥4.5:1) · --bb-danger-hover
+   minted (was hard-coded #c23a34 in Button/ConfirmDialog).
+   v1.7: --bb-overlay minted — the modal / sheet scrim (was an
+   internal rgba in ConfirmDialog; hosted modals had none).
+   ============================================================ */
+:root {
+  /* ---- Brand · primary (BrandBridge Green) ---- */
+  --bb-green-50:  #f1f8e9;
+  --bb-green-100: #e0f0cc;
+  --bb-green-200: #c6e3a3;
+  --bb-green-300: #a8d575;
+  --bb-green-400: #8fc94f;
+  --bb-green-500: #78c040;   /* brand */
+  --bb-green-600: #61a532;
+  --bb-green-700: #4c8228;
+  --bb-green-800: #3b6420;
+  --bb-green-900: #2e4d1a;
+
+  /* ---- Neutral · warm charcoal ramp (ink = #282828) ---- */
+  --bb-neutral-0:   #ffffff;
+  --bb-neutral-25:  #fafbfa;
+  --bb-neutral-50:  #f4f6f4;
+  --bb-neutral-100: #e9ece9;
+  --bb-neutral-200: #d6dad6;
+  --bb-neutral-300: #b8beb8;
+  --bb-neutral-400: #8c948c;
+  --bb-neutral-500: #646b64;
+  --bb-neutral-600: #474d47;
+  --bb-neutral-700: #343834;
+  --bb-neutral-800: #282828;   /* ink */
+  --bb-neutral-900: #1a1c1a;
+
+  /* ---- Semantic · deliberately distinct hues ---- */
+  --bb-success:        #2e9e4f;
+  --bb-success-bg:     #e9f7ee;
+  --bb-success-border: #a8dfba;
+  --bb-success-text:   #1b6e37;
+
+  --bb-warning:        #e08a1e;
+  --bb-warning-bg:     #fdf3e3;
+  --bb-warning-border: #f5d49a;
+  --bb-warning-text:   #92590f;
+
+  --bb-danger:         #d6453f;
+  --bb-danger-bg:      #fceded;
+  --bb-danger-border:  #f2b5b2;
+  --bb-danger-text:    #8f2620;
+  --bb-danger-hover:   #c23a34;   /* v1.4: minted — was hard-coded in Button/ConfirmDialog */
+
+  --bb-info:           #2d74c8;
+  --bb-info-bg:        #eaf2fc;
+  --bb-info-border:    #aecbee;
+  --bb-info-text:      #1b4d88;
+
+  --bb-priority:       #8b46c8;
+  --bb-priority-bg:    #f4ecfb;
+  --bb-priority-border:#d8bdef;
+  --bb-priority-text:  #5e2a8c;
+
+  /* ---- Semantic aliases (surface / text / line) ---- */
+  --bb-bg:            var(--bb-neutral-50);
+  --bb-surface:       var(--bb-neutral-0);
+  --bb-surface-sunk:  var(--bb-neutral-100);
+  --bb-text:          var(--bb-neutral-800);
+  --bb-text-muted:    var(--bb-neutral-500);
+  --bb-text-subtle:   var(--bb-neutral-400);  /* v1.4: dots/icons/hairlines only — retired as a text colour, fails 3.1:1 on white */
+  --bb-line:          var(--bb-neutral-200);
+  --bb-line-strong:   var(--bb-neutral-300);
+  --bb-primary:       var(--bb-green-500);
+  --bb-primary-hover: var(--bb-green-600);
+  --bb-primary-text:  var(--bb-neutral-0);
+  --bb-focus-ring:    var(--bb-green-700);   /* v1.4: was green-400 (#8fc94f, fails 3:1); ratified 30 Jul */
+
+  /* ---- v1.4: disabled pair, declared explicitly (ratified 30 Jul) ---- */
+  --bb-disabled-bg:   var(--bb-neutral-100);
+  --bb-disabled-text: var(--bb-neutral-500);  /* 4.6:1 on --bb-disabled-bg */
+
+  /* ---- v1.7: scrim behind modals and sheets (ink #282828 at 45%, no blur) ---- */
+  --bb-overlay:       rgba(40, 40, 40, 0.45);
+}
+
+/* ============================================================
+   BrandBridge — Typography tokens
+   One family across both surfaces (Montserrat); JetBrains Mono
+   carries traceability codes only.
+   ============================================================ */
+:root {
+  --bb-font-sans: "Montserrat", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --bb-font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+
+  /* Composite font shorthands (weight size/line family) */
+  --bb-text-display: 700 34px/1.15 var(--bb-font-sans);
+  --bb-text-h1: 700 26px/1.2 var(--bb-font-sans);
+  --bb-text-h2: 600 20px/1.25 var(--bb-font-sans);
+  --bb-text-h3: 600 16px/1.3 var(--bb-font-sans);
+  --bb-text-body: 400 15px/1.5 var(--bb-font-sans);
+  --bb-text-small: 400 13px/1.45 var(--bb-font-sans);
+  --bb-text-label: 600 12px/1.3 var(--bb-font-sans);
+  --bb-text-code: 500 12px/1.4 var(--bb-font-mono);
+
+  /* Raw sizes (when shorthand is impractical) */
+  --bb-size-display: 34px;
+  --bb-size-h1: 26px;
+  --bb-size-h2: 20px;
+  --bb-size-h3: 16px;
+  --bb-size-body: 15px;
+  --bb-size-small: 13px;
+  --bb-size-label: 12px;
+
+  /* Weights */
+  --bb-weight-regular: 400;
+  --bb-weight-medium: 500;
+  --bb-weight-semibold: 600;
+  --bb-weight-bold: 700;
+  --bb-weight-black: 800;
+}
+
+/* ============================================================
+   BrandBridge — Spacing, radius, elevation, layout, breakpoints
+   4px base grid; shared across Field and Console surfaces.
+   ============================================================ */
+:root {
+  /* ---- Spacing (4px base) ---- */
+  --bb-space-1: 4px;
+  --bb-space-2: 8px;
+  --bb-space-3: 12px;
+  --bb-space-4: 16px;
+  --bb-space-5: 20px;
+  --bb-space-6: 24px;
+  --bb-space-8: 32px;
+  --bb-space-10: 40px;
+  --bb-space-12: 48px;
+
+  /* ---- Radius ---- */
+  --bb-radius-sm: 6px;
+  --bb-radius-md: 10px;
+  --bb-radius-lg: 14px;
+  --bb-radius-pill: 999px;
+
+  /* ---- Elevation ---- */
+  --bb-shadow-sm: 0 1px 2px rgba(40,40,40,.06);
+  --bb-shadow-md: 0 2px 8px rgba(40,40,40,.08);
+  --bb-shadow-lg: 0 12px 34px rgba(40,40,40,.16);
+
+  /* ---- Field surface (mobile) ---- */
+  --bb-tap-min: 44px;
+  --bb-input-font: 16px;
+  --bb-field-max: 520px;
+  /* v1.8 (W7): floor for kit Button / ConfirmDialog button heights. 0px = no floor (console). */
+  --bb-btn-min-h: 0px;
+
+  /* ---- Breakpoints (reference; used in media queries) ---- */
+  --bb-bp-sm: 480px;
+  --bb-bp-md: 768px;
+  --bb-bp-lg: 1024px;
+  --bb-bp-xl: 1280px;
+}
+
+/* v1.8 (W7, ruling C) — FIELD shell opt-in. Put data-bb-surface="field" on the field app's root
+   (or any field screen container): every kit Button and ConfirmDialog button inside is at least
+   --bb-tap-min (44px). Console never sets it, so console density is unchanged. */
+[data-bb-surface="field"] {
+  --bb-btn-min-h: var(--bb-tap-min);
+}
