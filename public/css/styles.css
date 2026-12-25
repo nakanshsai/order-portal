@@ -60,6 +60,11 @@ textarea { resize: vertical; }
 .hint { color: var(--bb-text-muted); font: 400 var(--bb-size-label)/1.4 var(--bb-font-sans); }
 .error { color: var(--bb-danger-text); font: var(--bb-weight-medium) var(--bb-size-small)/1.45 var(--bb-font-sans); }
 .error:empty { display: none; }
+/* Every problem ends with its code, which people read out when they ask for help */
+.error-code { color: inherit; font: 500 0.92em/1 var(--bb-font-mono); white-space: nowrap; opacity: 0.85; }
+.help-line { color: var(--bb-text-muted); font: var(--bb-text-small); }
+.help-line a { color: var(--link); font-weight: var(--bb-weight-semibold); }
+.sign-in .help-line { text-align: center; }
 .empty { max-width: 60ch; padding: var(--bb-space-8) 0; color: var(--bb-text-muted); }
 
 /* Badges always carry a word, so colour is never the only sign */
@@ -112,6 +117,35 @@ textarea { resize: vertical; }
 .shop { display: block; width: 100%; min-height: 56px; padding: var(--bb-space-3) var(--bb-space-4); border: 1px solid var(--bb-line-strong); border-radius: var(--bb-radius-md); background: var(--bb-surface); text-align: left; cursor: pointer; }
 .shop:hover { border-color: var(--bb-green-600); background: var(--bb-green-50); }
 
+/* Full-page messages. The bridge is missing its middle while something can't get through. */
+.screen {
+  display: grid; align-content: center; justify-items: center; gap: var(--bb-space-4); min-height: 100vh; min-height: 100dvh;
+  padding: var(--bb-space-8) var(--bb-space-5); text-align: center;
+}
+.screen-logo { width: auto; height: 52px; }
+.screen h1 { font: var(--bb-text-h1); text-wrap: balance; }
+.screen h1:focus { outline: none; }
+.screen p { max-width: 24rem; }
+.screen-extra { font-weight: var(--bb-weight-semibold); }
+.screen .button { min-height: 48px; min-width: 11rem; font-size: var(--bb-size-body); }
+.screen .screen-code { color: var(--bb-text-muted); font: var(--bb-text-code); }
+.opening { animation: appear 0.3s 0.4s both; }
+@keyframes appear { from { opacity: 0; } }
+.bridge { width: min(100%, 19rem); height: auto; margin: var(--bb-space-6) 0 var(--bb-space-2); overflow: visible; fill: none; stroke-linecap: round; stroke-linejoin: round; stroke-width: 8; }
+.bridge .side, .bridge .span { stroke: var(--bb-primary); }
+.bridge .water { stroke: var(--bb-neutral-200); stroke-width: 4; }
+.bridge .missing { stroke: var(--bb-neutral-300); stroke-width: 3; stroke-dasharray: 1 8; }
+.bridge.gap .span { opacity: 0; transform: translateY(-44px); }
+.bridge.joining .span { animation: lower 2.4s ease-in-out infinite; }
+.bridge.joined .span { transition: transform 0.35s cubic-bezier(0.3, 0, 0.3, 1), opacity 0.15s; }
+@keyframes lower { 0%, 100% { transform: translateY(-34px); } 50% { transform: translateY(-14px); } }
+
+.offline-bar {
+  position: sticky; z-index: 25; top: 0; padding: 10px var(--bb-space-5); border-bottom: 1px solid var(--bb-warning-border);
+  background: var(--bb-warning-bg); color: var(--bb-warning-text); font: var(--bb-text-small);
+}
+.offline-bar p { max-width: 73.5rem; margin: auto; }
+
 /* Ordering */
 .page { max-width: 76rem; margin: auto; padding: var(--bb-space-6) var(--bb-space-5) 4rem; }
 .order-page {
@@ -121,7 +155,7 @@ textarea { resize: vertical; }
 .entity { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px var(--bb-space-3); margin-top: var(--bb-space-1); overflow-wrap: anywhere; }
 .entity .code { color: var(--bb-text-muted); }
 /* The search box stays in view while the list scrolls under it */
-.finder { position: sticky; z-index: 5; top: 0; margin-top: var(--bb-space-2); padding: var(--bb-space-3) 0; background: var(--bb-bg); }
+.finder { position: sticky; z-index: 5; top: var(--offline-bar, 0px); margin-top: var(--bb-space-2); padding: var(--bb-space-3) 0; background: var(--bb-bg); }
 .narrow { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--bb-space-3); }
 .narrow:empty { display: none; }
 .found-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 var(--bb-space-4); min-height: 48px; margin-bottom: var(--bb-space-2); }
@@ -159,7 +193,7 @@ textarea { resize: vertical; }
 .chosen .stepper .qty { border-color: var(--bb-green-600); background: var(--bb-green-100); }
 
 /* The order slip */
-.slip-panel { position: sticky; top: var(--bb-space-5); max-height: calc(100vh - 2.5rem); overflow-y: auto; }
+.slip-panel { position: sticky; top: calc(var(--offline-bar, 0px) + var(--bb-space-5)); max-height: calc(100vh - 2.5rem - var(--offline-bar, 0px)); overflow-y: auto; }
 .slip { display: grid; gap: var(--bb-space-4); padding: var(--bb-space-5); }
 .slip-head { display: flex; align-items: center; justify-content: space-between; gap: var(--bb-space-4); }
 .slip-head h2 { font: var(--bb-text-h2); }
@@ -191,7 +225,7 @@ textarea { resize: vertical; }
 /* Past orders */
 .past-list { display: grid; gap: var(--bb-space-3); max-width: 44rem; margin-top: var(--bb-space-5); }
 .past { padding: 0 var(--bb-space-4); }
-.past summary { display: flex; flex-wrap: wrap; align-items: center; gap: var(--bb-space-1) var(--bb-space-5); min-height: 56px; border-radius: var(--bb-radius-sm); cursor: pointer; }
+.past summary { display: flex; flex-wrap: wrap; align-items: center; gap: var(--bb-space-1) var(--bb-space-5); min-height: 56px; padding-block: var(--bb-space-2); border-radius: var(--bb-radius-sm); cursor: pointer; }
 .past summary::after { content: ''; width: 8px; height: 8px; border: solid var(--bb-neutral-500); border-width: 0 2px 2px 0; rotate: 45deg; }
 .past[open] summary::after { rotate: 225deg; }
 .past-when { flex: 1; }
@@ -200,8 +234,8 @@ textarea { resize: vertical; }
 .badge.cancelled { text-decoration: line-through; }
 
 #toast {
-  position: fixed; z-index: 30; left: 50%; bottom: 5.5rem; translate: -50% 0; display: flex; align-items: center; gap: 10px;
-  width: max-content; max-width: calc(100vw - 2.5rem); padding: 11px 14px; border: 1px solid var(--edge); border-radius: var(--bb-radius-md);
+  position: fixed; z-index: 30; inset: auto 0 5.5rem; margin: auto; display: flex; align-items: center; gap: 10px;
+  width: fit-content; max-width: calc(100vw - 2.5rem); padding: 11px 14px; border: 1px solid var(--edge); border-radius: var(--bb-radius-md);
   background: var(--fill); box-shadow: var(--bb-shadow-md); color: var(--words); font: var(--bb-weight-medium) var(--bb-size-small)/1.4 var(--bb-font-sans);
   opacity: 0; visibility: hidden; transition: opacity 0.15s;
 }
@@ -264,6 +298,13 @@ textarea { resize: vertical; }
 .steps { display: grid; gap: var(--bb-space-2); margin: 0; padding: 0; list-style: none; }
 .steps li { display: grid; grid-template-columns: minmax(0, 15rem) auto; align-items: center; justify-content: start; gap: var(--bb-space-3); }
 
+/* Help */
+.group h3 { margin: var(--bb-space-5) 0 var(--bb-space-2); font: 700 var(--bb-size-body)/1.3 var(--bb-font-sans); }
+.codes th:first-child { width: 7rem; }
+.past .error-code { color: var(--bb-danger-text); }
+.past .slip-meta { margin: 0 0 var(--bb-space-3); }
+pre.details { max-height: 16rem; margin: 0; overflow: auto; font: var(--bb-text-code); }
+
 /* On and off is shown by position and words, not by colour alone */
 .switch { display: inline-flex; align-items: center; gap: 10px; min-height: 40px; padding: 0; border: 0; border-radius: var(--bb-radius-sm); background: none; cursor: pointer; }
 .switch::before {
@@ -305,7 +346,7 @@ dialog::backdrop { background: rgba(40, 40, 40, 0.45); background: var(--bb-over
   }
   .order-bar .button { flex: none; }
   .order-bar span { text-wrap: balance; }
-  .slip-panel { position: fixed; z-index: 20; inset: 0; max-height: none; padding: var(--bb-space-3); background: var(--bb-bg); visibility: hidden; translate: 0 100%; transition: translate 0.2s ease-out, visibility 0.2s; }
+  .slip-panel { position: fixed; z-index: 20; inset: var(--offline-bar, 0px) 0 0; max-height: none; padding: var(--bb-space-3); background: var(--bb-bg); visibility: hidden; translate: 0 100%; transition: translate 0.2s ease-out, visibility 0.2s; }
   .slip-open .slip-panel { visibility: visible; translate: none; transition: translate 0.2s ease-out; }
   .slip-open { overflow: hidden; }
   .slip-close { display: block; }

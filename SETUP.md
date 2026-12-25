@@ -52,6 +52,7 @@ Done when: you have the URL and the token.
 | `settings` | Everything on the Settings page, and your scrambled admin password | Settings |
 | `sessions` | Who is signed in | The portal |
 | `sign_in_codes` | One-time codes from the last day, scrambled | The portal |
+| `problems` | Unexpected failures from the last 30 days, shown under Help | The portal |
 
 A portal that is already running gets new tables and columns by itself when a new version starts. Nothing in it is lost.
 
@@ -71,7 +72,7 @@ Done when: the sign-in page opens.
 The online portal starts empty, with its own settings.
 
 1. Open the address with `/admin` on the end. It asks for a setup code, so that nobody else can claim your portal first. In Render, open the service, choose **Logs** and copy the code.
-2. Enter your business name and choose your admin password. Use a different one from the portal on your computer.
+2. Enter your business name and choose your admin password. Use a different one from the portal on your computer. Under **Settings**, **Business**, add the phone number or email retailers should use for help.
 3. Go to **Settings**, then **Sending email**. Enter the address orders go to, and the address they come from, which must end in the domain you verified. Choose Resend and paste the key from step 1.
 4. On your computer's portal, choose **Products**, then **Download products**. Online, choose **Import products** and pick that file.
 5. **Retailers**: add yourself as a test retailer with your own email address.
@@ -87,6 +88,19 @@ Codes by email work after step 5, with nothing else to set up. For SMS, India's 
 2. Sign up at [msg91.com](https://msg91.com) and add that sender ID and wording as an OTP template.
 3. In the portal, open **Settings**, then **Retailer sign-in**. Choose MSG91 and enter the auth key and template ID.
 4. Use **Test a sign-in code** with your own phone number. If it can't be sent, the reason is shown there.
+
+## If the portal doesn't start
+
+Open the service in Render and choose **Logs**. The portal writes a code and the reason there:
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `SYS-02` | The database can't be reached | Check that the database is running in Turso. The portal keeps trying for two minutes |
+| `SYS-07` | The database refused the token | Create a new token in Turso, and put it in `DATABASE_AUTH_TOKEN` under **Environment** |
+| `SYS-08` | The database refused the request | Check in Turso whether the plan's limit is used up or the database is blocked |
+| `SYS-09` | The database address is wrong | Copy it again from Turso into `DATABASE_URL`. It starts with `libsql://` |
+
+If a new version can't start, Render keeps the previous one running. Every other code is explained in the admin area under **Help**.
 
 ## Later
 

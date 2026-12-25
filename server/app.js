@@ -2,11 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { randomPassword } from '../public/js/password.js';
-import { createAuth, hashPassword } from './auth.js';
+import { ERRORS } from '../public/js/errors.js';
+import { createAuth, failureLimiter, hashPassword } from './auth.js';
 import { createCodes, phoneDigits } from './codes.js';
 import { parseTable, toCsv } from './csv.js';
 import { isUniqueError } from './db.js';
 import { emailAddress, HttpError, id, price, text } from './http.js';
+import { offlineWorker } from './offline.js';
+import { errorPage } from './page.js';
+import { createProblems } from './problems.js';
 
 const PUBLIC = fileURLToPath(new URL('../public/', import.meta.url));
 const PAGE = 100;
@@ -16,6 +20,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
   const app = express();
   const codes = createCodes({ db, settings, mailer, makeSms, log });
   const auth = createAuth({ db, settings, codes, log });
+  const problems = createProblems({ db, log });
   const marks = (list) => list.map(() => '?').join(', ');
 
   const localDate = (date) => {
@@ -28,7 +33,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
   const statusLabel = (key) => settings.values.statuses.find((status) => status.key === key)?.label ?? key;
   const readDate = (value) => {
     if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-      throw new HttpError(400, 'Dates must look like 2026-01-31.');
+      throw new HttpError('FORM-08', 'Dates must look like 2026-01-31.');
     }
     return value;
   };
@@ -53,7 +58,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
   api.use((req, res, next) => {
     res.set('Cache-Control', 'no-store');
     if (req.method !== 'GET' && req.get('sec-fetch-site') === 'cross-site') {
-      throw new HttpError(403, 'This request came from another website.');
+      throw new HttpError('SYS-06', 'This request came from another website.');
     }
     next();
   });
@@ -84,15 +89,26 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
   // ---- Retailers placing orders ----
 
   api.get('/config', (req, res) => {
-    const { businessName, signInMessage, statuses, maxQuantity } = settings.values;
-    res.json({ businessName, signInMessage, statuses, maxQuantity, signIn: codes.ways() });
+    const { businessName, signInMessage, statuses, maxQuantity, helpPhone, helpEmail } = settings.values;
+    res.json({ businessName, signInMessage, statuses, maxQuantity, signIn: codes.ways(), help: { phone: helpPhone, email: helpEmail } });
+  });
+
+  // A page that crashed in someone's browser tells the admin about it here. Each visitor can only send a few.
+  const reports = failureLimiter({ max: 20, windowMs: 15 * 60 * 1000 });
+  api.post('/problems', (req, res) => {
+    const { code, place, detail } = req.body;
+    reports.check(req.ip);
+    reports.fail(req.ip);
+    if (!Object.hasOwn(ERRORS, code) || !code.startsWith('APP-')) throw new HttpError('FORM-07', 'Reload the page and try again.');
+    const browser = (req.get('user-agent') ?? '').slice(0, 200);
+    res.status(201).json({ ref: problems.record({ code, place, detail: `${String(detail ?? '').slice(0, 1200)}\n${browser}` }) });
   });
 
   /** Who has signed in, or the shops to choose from when one owner has several. */
   const signedIn = ({ retailer, shops }) => (retailer
     ? { retailer: aboutRetailer(retailer) }
     : { shops: shops.map(({ id, name, address, customer_code }) => ({ id, name, address, customer_code })) });
-  const aboutRetailer = ({ name, username, customer_code }) => ({ name, username, customer_code });
+  const aboutRetailer = ({ id, name, username, customer_code }) => ({ id, name, username, customer_code });
   const readChoice = (value) => (value === undefined ? undefined : id(value));
 
   api.post('/login/code', async (req, res) => res.json(await codes.request(req.body.contact)));
@@ -116,8 +132,9 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
 
   api.get('/me', auth.requireRetailer, (req, res) => res.json({ retailer: aboutRetailer(req.retailer) }));
 
+  // Says who's signed in too, because an owner may have switched shops in another tab.
   api.get('/products', auth.requireRetailer, async (req, res) => {
-    res.json({ products: await db.all(
+    res.json({ retailer: aboutRetailer(req.retailer), products: await db.all(
       `SELECT id, sku, sap_sku, name, brand, category, pack_size, mrp, unit FROM products WHERE active = 1
        ORDER BY category = '', category COLLATE NOCASE, name COLLATE NOCASE`) });
   });
@@ -129,26 +146,30 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
 
   api.post('/orders', auth.requireRetailer, async (req, res) => {
     const { retailer } = req;
-    const { requestId, items } = req.body;
-    if (typeof requestId !== 'string' || !UUID.test(requestId)) throw new HttpError(400, 'Reload the page and try again.');
+    const { requestId, items, shop, earlier } = req.body;
+    const isRequestId = (value) => typeof value === 'string' && UUID.test(value);
+    if (!isRequestId(requestId)) throw new HttpError('ORD-05', 'Reload the page and try again.');
+    if (shop !== undefined && shop !== retailer.id) {
+      throw new HttpError('ORD-06', `${retailer.name} has signed in on this browser since. Reload the page to order for them, or sign in again for your own shop.`);
+    }
     const note = text(req.body.note, 'Note', { max: 500, multiline: true });
-    if (!Array.isArray(items) || !items.length) throw new HttpError(400, 'Add a quantity to at least one product.');
-    if (items.length > 1000) throw new HttpError(400, 'An order can have at most 1,000 products.');
+    if (!Array.isArray(items) || !items.length) throw new HttpError('ORD-01', 'Add a quantity to at least one product.');
+    if (items.length > 1000) throw new HttpError('ORD-02', 'An order can have at most 1,000 products.');
 
     const { maxQuantity, orderNumberFrom } = settings.values;
     const quantities = new Map();
     for (const item of items) {
       const { productId, qty } = item ?? {};
-      if (!Number.isSafeInteger(productId) || quantities.has(productId)) throw new HttpError(400, 'Reload the page and try again.');
+      if (!Number.isSafeInteger(productId) || quantities.has(productId)) throw new HttpError('ORD-05', 'Reload the page and try again.');
       if (!Number.isInteger(qty) || qty < 1 || qty > maxQuantity) {
-        throw new HttpError(400, `Quantities must be whole numbers from 1 to ${maxQuantity}.`);
+        throw new HttpError('ORD-03', `Quantities must be whole numbers from 1 to ${maxQuantity}.`);
       }
       quantities.set(productId, qty);
     }
 
     // The same request sent twice (double tap, weak signal) returns the first order.
-    const findExisting = () =>
-      db.get('SELECT * FROM orders WHERE request_id = ? AND retailer_id = ?', [requestId, retailer.id]);
+    const findExisting = (request = requestId) =>
+      db.get('SELECT * FROM orders WHERE request_id = ? AND retailer_id = ?', [request, retailer.id]);
     const reply = async (order, status) => res.status(status).json({
       order: forRetailer((await withDetails([order]))[0]),
       copyTo: mailer.kind === 'preview' ? '' : order.retailer_email,
@@ -157,13 +178,21 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
     const existing = await findExisting();
     if (existing) return reply(existing, 200);
 
+    // The answer to an earlier try was lost, and the slip has been changed since. If that try did
+    // arrive, this would be a second order, so the retailer decides.
+    const before = isRequestId(earlier) && (await findExisting(earlier));
+    if (before) {
+      throw new HttpError('ORD-07', `Your earlier try did go through, as order ${before.number}. You can see it in Past orders. To place this slip as a second order, press Place order once more.`,
+        { placed: before.number });
+    }
+
     const ids = [...quantities.keys()];
     const products = await db.all(
       `SELECT id, sku, sap_sku, name, brand, pack_size, mrp, unit FROM products WHERE active = 1 AND id IN (${marks(ids)})
        ORDER BY category = '', category COLLATE NOCASE, name COLLATE NOCASE`, ids);
     if (products.length !== ids.length) {
       const found = new Set(products.map((p) => p.id));
-      throw new HttpError(409, 'Some products are no longer available. They’ve been taken off your slip. Check it and place the order again.',
+      throw new HttpError('ORD-04', 'Some products are no longer available. They’ve been taken off your slip. Check it and place the order again.',
         { unavailable: ids.filter((productId) => !found.has(productId)) });
     }
 
@@ -220,7 +249,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
 
   api.post('/admin/login', async (req, res) => {
     const { password } = req.body;
-    if (typeof password !== 'string' || !password) throw new HttpError(400, 'Password is required.');
+    if (typeof password !== 'string' || !password) throw new HttpError('FORM-01', 'Password is required.');
     await auth.signInAdmin(req, res, password);
     res.json({ ok: true });
   });
@@ -230,14 +259,22 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
   admin.use(auth.requireAdmin);
   api.use('/admin', admin);
 
-  /** `message` is the problem to report if a code is already used, or a function given the database's error. */
-  async function savingUnique(message, save) {
+  /** `taken` makes the error to report when a code is already used, given the database's own message. */
+  async function savingUnique(taken, save) {
     try {
       return await save();
     } catch (error) {
-      if (isUniqueError(error)) throw new HttpError(409, typeof message === 'function' ? message(error.message) : message);
-      throw error;
+      throw isUniqueError(error) ? taken(error.message) : error;
     }
+  }
+
+  /**
+   * Stops one person's changes from quietly replacing another's. `was` holds the details the form
+   * was opened with, and `now` the ones saved at this moment.
+   */
+  function checkUnchanged(now, was, fields, code, message) {
+    if (!was || typeof was !== 'object') return;
+    if (fields.some((field) => was[field] !== undefined && (was[field] ?? '') !== (now[field] ?? ''))) throw new HttpError(code, message);
   }
 
   const lower = (value) => value.toLowerCase();
@@ -250,14 +287,14 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
    * `required` columns must be there, and no two rows can share a value in the `unique` ones.
    */
   function readTable({ table, headings, required, unique, read }) {
-    if (typeof table !== 'string' || !table.trim()) throw new HttpError(400, 'Paste your list first.');
+    if (typeof table !== 'string' || !table.trim()) throw new HttpError('IMP-01', 'Paste your list first.');
     const [header, ...rows] = parseTable(table);
     const column = Object.fromEntries(Object.entries(headings).map(([name, aliases]) =>
       [name, header.findIndex((cell) => aliases.includes(lower(cell).replace(/[^a-z0-9]+/g, ' ').trim()))]));
     // Columns missing from the pasted list keep their current values.
     const has = (name) => column[name] >= 0;
     if (!required.some(has)) {
-      throw new HttpError(400, `The first row must be headings, including ${required.map((name) => headings[name][0]).join(' or ')}.`);
+      throw new HttpError('IMP-02', `The first row must be headings, including ${required.map((name) => headings[name][0]).join(' or ')}.`);
     }
     const seen = new Set();
     const list = [];
@@ -265,7 +302,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
     const cellText = (cell = '') => {
       // Excel shows long codes and phone numbers this way, and copies them with digits missing.
       if (/^\d(\.\d+)?E\+\d+$/i.test(cell)) {
-        throw new HttpError(400, `Excel has shortened a long number to ${cell}. Format that column as Text, enter the full number, and copy it again.`);
+        throw new HttpError('IMP-03', `Excel has shortened a long number to ${cell}. Format that column as Text, enter the full number, and copy it again.`);
       }
       return cell.replace(/^'(?=[=+\-@])/, '');
     };
@@ -275,7 +312,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
         const item = read(Object.fromEntries(Object.keys(headings).map((name) => [name, cellText(row[column[name]])])), has);
         for (const name of unique.filter((field) => item[field])) {
           const value = `${name} ${lower(item[name])}`;
-          if (seen.has(value)) throw new HttpError(400, `${item[name]} appears twice in this list.`);
+          if (seen.has(value)) throw new HttpError('IMP-04', `${item[name]} appears twice in this list.`);
           seen.add(value);
         }
         list.push(item);
@@ -284,7 +321,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
         throw error;
       }
     });
-    if (!list.length) throw new HttpError(400, 'There’s nothing below the heading row.');
+    if (!list.length) throw new HttpError('IMP-05', 'There’s nothing below the heading row.');
     return list;
   }
 
@@ -294,7 +331,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
     if (!word) return null;
     if (['yes', 'y', 'true', '1', 'active'].includes(word)) return 1;
     if (['no', 'n', 'false', '0', 'inactive'].includes(word)) return 0;
-    throw new HttpError(400, 'Active must be Yes or No.');
+    throw new HttpError('IMP-06', 'Active must be Yes or No.');
   }
 
   function sendCsv(res, name, rows) {
@@ -339,7 +376,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
     if (query.to) { where.push('order_date <= ?'); args.push(readDate(query.to)); }
     if (query.retailer) { where.push('retailer_id = ?'); args.push(id(query.retailer)); }
     if (query.status) {
-      if (!isStatus(query.status)) throw new HttpError(400, 'Unknown order status.');
+      if (!isStatus(query.status)) throw new HttpError('ORD-09', 'That order step doesn’t exist any more. Reload the page.');
       where.push('status = ?');
       args.push(query.status);
     }
@@ -376,27 +413,36 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
 
   async function sendOrder(res, orderId) {
     const order = await db.get('SELECT * FROM orders WHERE id = ?', [orderId]);
-    if (!order) throw new HttpError(404, 'That order doesn’t exist.');
+    if (!order) throw new HttpError('ORD-08', 'That order doesn’t exist.');
     res.json({ order: (await withDetails([order]))[0] });
   }
 
   admin.patch('/orders/:id', async (req, res) => {
-    if (!isStatus(req.body.status)) throw new HttpError(400, 'Unknown order status.');
-    await db.run('UPDATE orders SET status = ? WHERE id = ?', [req.body.status, id(req.params.id)]);
-    await sendOrder(res, id(req.params.id));
+    const { status, was } = req.body;
+    const orderId = id(req.params.id);
+    if (!isStatus(status)) throw new HttpError('ORD-09', 'That order step doesn’t exist any more. Reload the page.');
+    const { rowsAffected } = await db.run('UPDATE orders SET status = ? WHERE id = ? AND status = COALESCE(?, status)',
+      [status, orderId, typeof was === 'string' ? was : null]);
+    if (!rowsAffected) {
+      const order = await db.get('SELECT * FROM orders WHERE id = ?', [orderId]);
+      if (order && order.status !== status) {
+        throw new HttpError('ORD-10', `Someone else has just marked order ${order.number} ${lower(statusLabel(order.status))}. Change it again if you need to.`, { status: order.status });
+      }
+    }
+    await sendOrder(res, orderId);
   });
 
   admin.post('/orders/:id/email', async (req, res) => {
     const orderId = id(req.params.id);
     const { kind } = req.body;
-    if (!['order', 'copy'].includes(kind)) throw new HttpError(400, 'Choose which email to send.');
+    if (!['order', 'copy'].includes(kind)) throw new HttpError('FORM-07', 'Choose which email to send.');
     if (kind === 'copy') {
       // Use the retailer's address as it is now, in case it was missing or wrong before.
       const retailer = await db.get(
         'SELECT r.id, r.email FROM orders o LEFT JOIN retailers r ON r.id = o.retailer_id WHERE o.id = ?', [orderId]);
-      if (!retailer) throw new HttpError(404, 'That order doesn’t exist.');
-      if (!retailer.id) throw new HttpError(400, 'This retailer has been deleted, so there’s no address to send to.');
-      if (!retailer.email) throw new HttpError(400, 'This retailer has no email address. Add one on the Retailers page first.');
+      if (!retailer) throw new HttpError('ORD-08', 'That order doesn’t exist.');
+      if (!retailer.id) throw new HttpError('MAIL-01', 'This retailer has been deleted, so there’s no address to send to.');
+      if (!retailer.email) throw new HttpError('MAIL-02', 'This retailer has no email address. Add one on the Retailers page first.');
       await db.run(
         `INSERT INTO order_emails (order_id, kind, recipient, next_at) VALUES (?, 'copy', ?, ?)
          ON CONFLICT (order_id, kind) DO UPDATE SET recipient = excluded.recipient`,
@@ -425,11 +471,11 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
 
   // The message itself, shown in a locked-down frame because emails need inline styles.
   admin.get('/emails/:id/message', async (req, res) => {
+    res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'; sandbox");
     const email = await db.get('SELECT * FROM order_emails WHERE id = ?', [id(req.params.id)]);
-    if (!email) throw new HttpError(404, 'That email doesn’t exist.');
+    if (!email) throw new HttpError('MAIL-03', 'That email doesn’t exist.');
     const order = await db.get('SELECT * FROM orders WHERE id = ?', [email.order_id]);
     const items = await db.all('SELECT * FROM order_items WHERE order_id = ? ORDER BY id', [email.order_id]);
-    res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'; sandbox");
     res.type('html').send(`<!doctype html><meta charset="utf-8"><title>Email</title>${mailer.show(email, order, items).html}`);
   });
 
@@ -486,7 +532,13 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
   const INSERT_PRODUCT = `INSERT INTO products (${PRODUCT_FIELDS.join(', ')}, active) VALUES (${marks(PRODUCT_FIELDS)}, ?)`;
   const UPDATE_PRODUCT = `UPDATE products SET ${PRODUCT_FIELDS.map((field) => `${field} = ?`).join(', ')}, active = COALESCE(?, active) WHERE id = ?`;
   const productTaken = (p) => (problem) => (problem.includes('sap_sku')
-    ? `SAP SKU ID ${p.sap_sku} is already used by another product.` : `SKU code ${p.sku} is already used by another product.`);
+    ? new HttpError('PROD-02', `SAP SKU ID ${p.sap_sku} is already used by another product.`)
+    : new HttpError('PROD-01', `SKU code ${p.sku} is already used by another product.`));
+  const findProduct = async (productId) => {
+    const product = await db.get('SELECT * FROM products WHERE id = ?', [productId]);
+    if (!product) throw new HttpError('PROD-03', 'That product doesn’t exist any more. Someone may have deleted it.');
+    return product;
+  };
 
   admin.get('/products', async (req, res) => {
     res.json({ products: await db.all(
@@ -508,9 +560,11 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
   });
 
   admin.put('/products/:id', async (req, res) => {
+    const productId = id(req.params.id);
     const p = readProduct(withSku(req.body));
-    const result = await savingUnique(productTaken(p), () => db.run(UPDATE_PRODUCT, [...productValues(p), null, id(req.params.id)]));
-    if (!result.rowsAffected) throw new HttpError(404, 'That product doesn’t exist.');
+    checkUnchanged(await findProduct(productId), req.body.was, PRODUCT_FIELDS, 'PROD-05',
+      'Someone else changed this product while you had it open. Close this and open it again to see their changes.');
+    await savingUnique(productTaken(p), () => db.run(UPDATE_PRODUCT, [...productValues(p), null, productId]));
     res.json({ ok: true });
   });
 
@@ -522,8 +576,8 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
       deactivate: 'UPDATE products SET active = 0 WHERE id = ?',
       delete: 'DELETE FROM products WHERE id = ?',
     };
-    if (!Object.hasOwn(change, action)) throw new HttpError(400, 'Choose what to do with these products.');
-    if (!Array.isArray(ids) || !ids.length || ids.length > 5000) throw new HttpError(400, 'Choose at least one product.');
+    if (!Object.hasOwn(change, action)) throw new HttpError('FORM-07', 'Choose what to do with these products.');
+    if (!Array.isArray(ids) || !ids.length || ids.length > 5000) throw new HttpError('PROD-04', 'Choose at least one product.');
     const results = await db.batch(ids.map((value) => ({ sql: change[action], args: [id(value)] })));
     res.json({ count: results.reduce((sum, result) => sum + result.rowsAffected, 0) });
   });
@@ -556,11 +610,11 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
           found = bySap.get(lower(sapCode));
           if (!found) {
             const named = (byName.get(sameName(name)) ?? []).filter((row) => !sapCode || (!row[sap] && !matched.has(row.id)));
-            if (named.length > 1 && !(twins && sapCode)) throw new HttpError(400, `${named.length} here are called ${name}. Add their codes to the list, so the right one is updated.`);
+            if (named.length > 1 && !(twins && sapCode)) throw new HttpError('IMP-07', `${named.length} here are called ${name}. Add their codes to the list, so the right one is updated.`);
             [found] = named;
           }
         }
-        if (found && matched.has(found.id)) throw new HttpError(400, `${found[own]} appears twice in this list.`);
+        if (found && matched.has(found.id)) throw new HttpError('IMP-04', `${found[own]} appears twice in this list.`);
         if (found) matched.add(found.id);
         return found;
       },
@@ -594,19 +648,19 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
         const given = Object.fromEntries(['sap_sku', 'name', 'brand', 'category', 'mrp', 'unit'].filter(has).map((name) => [name, cells[name]]));
         if (has('pack_size')) given.pack_size = packSize(cells.pack_size, cells.pack_unit);
         const sku = cells.newSku || cells.sku || current?.sku || cells.sap_sku;
-        if (!sku) throw new HttpError(400, `${cells.name || 'This product'} is new, so it needs a SAP SKU ID or an SKU code.`);
+        if (!sku) throw new HttpError('IMP-08', `${cells.name || 'This product'} is new, so it needs a SAP SKU ID or an SKU code.`);
         return { ...readProduct({ ...current, ...given, sku }), active: readYesNo(cells.active), current };
       },
     });
-    if (list.length > 5000) throw new HttpError(400, 'Import at most 5,000 products at a time.');
+    if (list.length > 5000) throw new HttpError('IMP-09', 'Import at most 5,000 products at a time.');
     for (const p of list) {
       for (const [codes, field] of [[byOwn, 'sku'], [bySap, 'sap_sku']]) {
         const owner = codes.get(lower(p[field]));
-        if (owner && owner !== p.current && !matched.has(owner.id)) throw new HttpError(409, productTaken(p)(field));
+        if (owner && owner !== p.current && !matched.has(owner.id)) throw productTaken(p)(field);
       }
     }
 
-    await savingUnique('Your products changed while importing. Import the list again.', () => db.batch([
+    await savingUnique(() => new HttpError('IMP-10', 'Your products changed while importing. Import the list again.'), () => db.batch([
       // Free the codes being changed first, so two products can swap codes.
       ...list.filter(({ current, ...p }) => current && (current.sku !== p.sku || current.sap_sku !== p.sap_sku)).map(({ current }) => ({
         sql: `UPDATE products SET sku = ?, sap_sku = '' WHERE id = ?`, args: [`changing-${current.id}-${randomUUID()}`, current.id],
@@ -623,13 +677,13 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
   const readRetailer = (body) => {
     const username = text(body.username, 'Username', { max: 80, required: true });
     if (!/^[a-z0-9][a-z0-9._@+-]*$/i.test(username)) {
-      throw new HttpError(400, 'Username can use letters, numbers and . _ - @ +, with no spaces.');
+      throw new HttpError('SHOP-04', 'Username can use letters, numbers and . _ - @ +, with no spaces.');
     }
     const email = text(body.email, 'Email', { max: 200 });
     if (email) emailAddress(email);
     const phone = text(body.phone, 'Phone', { max: 40 });
     if (phone && !phoneDigits(phone, settings.values.countryCode)) {
-      throw new HttpError(400, `“${phone}” isn’t a complete phone number. Enter one number, such as 98200 00000.`);
+      throw new HttpError('FORM-06', `“${phone}” isn’t a complete phone number. Enter one number, such as 98200 00000.`);
     }
     return {
       username,
@@ -642,7 +696,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
   };
   const readPassword = (value) => {
     const password = text(value, 'Password', { max: 80, required: true });
-    if (password.length < 6) throw new HttpError(400, 'Password must be at least 6 characters.');
+    if (password.length < 6) throw new HttpError('SHOP-05', 'Password must be at least 6 characters.');
     return password;
   };
   const RETAILER_FIELDS = ['name', 'customer_code', 'username', 'email', 'phone', 'address'];
@@ -658,7 +712,8 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
   });
   const signOutEverywhere = (retailerId) => ({ sql: 'DELETE FROM sessions WHERE retailer_id = ?', args: [retailerId] });
   const retailerTaken = (r) => (problem) => (problem.includes('customer_code')
-    ? `Customer code ${r.customer_code} is already used by another retailer.` : `Username ${r.username} is already used by another retailer.`);
+    ? new HttpError('SHOP-02', `Customer code ${r.customer_code} is already used by another retailer.`)
+    : new HttpError('SHOP-01', `Username ${r.username} is already used by another retailer.`));
 
   /** A username for a retailer who wasn't given one: the customer code, or else the name. */
   function makeUsername({ customer_code: code = '', name = '' }, taken) {
@@ -693,7 +748,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
     const taken = new Set((await db.all('SELECT username FROM retailers')).map((r) => lower(r.username)));
     const r = readRetailer({ ...req.body, username: req.body.username || makeUsername(req.body, taken) });
     if (!req.body.password && !canGetCodes(r)) {
-      throw new HttpError(400, 'Add a password. A sign-in code can’t be sent to this retailer yet.');
+      throw new HttpError('SHOP-06', 'Add a password. A sign-in code can’t be sent to this retailer yet.');
     }
     const passwordHash = req.body.password ? await hashPassword(readPassword(req.body.password)) : '';
     await savingUnique(retailerTaken(r), () => db.batch([insertRetailer(r, passwordHash)]));
@@ -705,12 +760,15 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
     const r = readRetailer(req.body);
     const active = req.body.active !== false;
     const passwordHash = req.body.password ? await hashPassword(readPassword(req.body.password)) : null;
-    const [result] = await savingUnique(retailerTaken(r), () => db.batch([
+    const now = await db.get('SELECT * FROM retailers WHERE id = ?', [retailerId]);
+    if (!now) throw new HttpError('SHOP-03', 'That retailer doesn’t exist any more. Someone may have deleted them.');
+    checkUnchanged(now, req.body.was, [...RETAILER_FIELDS, 'active'], 'SHOP-07',
+      'Someone else changed this retailer while you had them open. Close this and open it again to see their changes.');
+    await savingUnique(retailerTaken(r), () => db.batch([
       updateRetailer(r, passwordHash, active ? 1 : 0, retailerId),
       // A new password, or blocking the retailer, signs out every phone and computer they use.
       ...(passwordHash || !active ? [signOutEverywhere(retailerId)] : []),
     ]));
-    if (!result.rowsAffected) throw new HttpError(404, 'That retailer doesn’t exist.');
     res.json({ username: r.username });
   });
 
@@ -720,7 +778,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
     const [, result] = await db.batch([
       signOutEverywhere(retailerId), { sql: 'DELETE FROM retailers WHERE id = ?', args: [retailerId] },
     ]);
-    if (!result.rowsAffected) throw new HttpError(404, 'That retailer doesn’t exist.');
+    if (!result.rowsAffected) throw new HttpError('SHOP-03', 'That retailer doesn’t exist.');
     res.json({ ok: true });
   });
 
@@ -757,15 +815,15 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
     });
     for (const r of list) {
       const owner = bySap.get(lower(r.customer_code));
-      if (owner && owner !== r.current && !matched.has(owner.id)) throw new HttpError(409, retailerTaken(r)('customer_code'));
+      if (owner && owner !== r.current && !matched.has(owner.id)) throw retailerTaken(r)('customer_code');
       // Someone who can't be sent a code needs a password to get in.
       if (!r.current && !r.password && !canGetCodes(r)) r.password = randomPassword();
     }
     // Scrambling passwords is slow on purpose, so a longer list could time out on a small server.
     if (list.filter((r) => r.password).length > 200) {
-      throw new HttpError(400, 'Import at most 200 retailers with passwords at a time. Retailers who sign in with a code don’t need one.');
+      throw new HttpError('IMP-09', 'Import at most 200 retailers with passwords at a time. Retailers who sign in with a code don’t need one.');
     }
-    if (list.length > 5000) throw new HttpError(400, 'Import at most 5,000 retailers at a time.');
+    if (list.length > 5000) throw new HttpError('IMP-09', 'Import at most 5,000 retailers at a time.');
 
     const statements = await Promise.all(list.map(async (r) => {
       const passwordHash = r.password ? await hashPassword(r.password) : null;
@@ -777,28 +835,61 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
     }));
     const freed = list.filter((r) => r.current?.customer_code && r.current.customer_code !== r.customer_code)
       .map((r) => ({ sql: `UPDATE retailers SET customer_code = '' WHERE id = ?`, args: [r.current.id] }));
-    await savingUnique('Your retailers changed while importing. Import the list again.', () => db.batch([...freed, ...statements.flat()]));
+    await savingUnique(() => new HttpError('IMP-10', 'Your retailers changed while importing. Import the list again.'), () => db.batch([...freed, ...statements.flat()]));
     const credentials = list.filter((r) => r.password).map(({ name, username, password }) => ({ name, username, password }))
       .sort((a, b) => a.name.localeCompare(b.name));
     res.json({ count: list.length, added: list.filter((r) => !r.current).length, credentials });
   });
 
-  api.use((req, res) => res.status(404).json({ error: 'Not found.' }));
+  // -- Help --
+
+  admin.get('/problems', async (req, res) => res.json({ problems: await problems.list() }));
+
+  api.use(() => { throw new HttpError('SYS-03', 'That address isn’t part of the portal.'); });
   app.use('/api', api);
 
   // ---- Pages ----
 
+  const worker = offlineWorker(PUBLIC);
+  app.get('/sw.js', (req, res) => res.type('text/javascript').set('Cache-Control', 'no-cache').send(worker));
   app.use('/fonts', express.static(`${PUBLIC}fonts`, { maxAge: '30d', immutable: true }));
   app.use(express.static(PUBLIC, { extensions: ['html'] }));
-  app.use((req, res) => res.status(404).type('text').send('Page not found'));
+  app.use(() => { throw new HttpError('SYS-03', 'There’s nothing at this address. Check it, or start from the order page.'); });
 
-  app.use((error, req, res, next) => {
-    if (res.headersSent) return next(error);
-    if (error instanceof HttpError) return res.status(error.status).json({ error: error.message, ...error.extra });
-    if (error.type === 'entity.too.large') return res.status(413).json({ error: 'That’s too much data to send at once.' });
-    if (error.type === 'entity.parse.failed') return res.status(400).json({ error: 'The request wasn’t valid.' });
-    log.error(error);
-    res.status(500).json({ error: 'Something went wrong on the server. Try again in a minute.' });
+  /** Turns anything that was thrown into an error with a code. */
+  function explain(error, req) {
+    if (error instanceof HttpError) return error;
+    if (error.type === 'entity.too.large') return new HttpError('SYS-04', 'That’s too much to send at once. Split it into smaller parts.');
+    if (error.status === 404) return new HttpError('SYS-03', 'There’s nothing at this address.');
+    if (error.status >= 400 && error.status < 500) return new HttpError('SYS-05', 'The server couldn’t read that. Reload the page and try again.');
+    const place = `${req.method} ${req.path}`;
+    const ref = problems.record({ code: 'SYS-01', place, who: req.retailer?.name ?? (req.isAdmin ? 'Admin' : ''), detail: error.stack ?? error });
+    log.error(`SYS-01 ${ref}, ${place}:`, error);
+    return new HttpError('SYS-01', 'Something went wrong on the server. Try again in a minute.', { ref });
+  }
+
+  let lastOutage = 0;
+  /** Notes a database outage for the admin, once every ten minutes at most. */
+  function noteOutage({ code, cause, message }, req) {
+    log.error(`${code}, ${req.method} ${req.path}: ${cause?.message ?? message}`);
+    if (Date.now() - lastOutage < 10 * 60_000) return;
+    lastOutage = Date.now();
+    problems.record({ code, place: `${req.method} ${req.path}`, detail: `The database couldn’t be used. ${cause?.message ?? message}` });
+  }
+
+  const TITLES = { 'SYS-01': 'Something went wrong', 'SYS-03': 'This page doesn’t exist', 'SIGN-01': 'You’re signed out' };
+
+  app.use((thrown, req, res, next) => {
+    if (res.headersSent) return next(thrown);
+    const error = explain(thrown, req);
+    const { code, status, message, extra } = error;
+    if (status === 503) noteOutage(error, req);
+    if (extra.retryAfter) res.set('Retry-After', String(extra.retryAfter));
+    res.status(status);
+    if (req.path.startsWith('/api/') && req.accepts(['json', 'html']) !== 'html') return res.json({ error: message, code, ...extra });
+    res.type('html').send(errorPage({
+      title: TITLES[code] ?? 'That didn’t work', text: message, code, ref: extra.ref, businessName: settings.values.businessName,
+    }));
   });
 
   return app;

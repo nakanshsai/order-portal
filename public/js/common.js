@@ -1,3 +1,5 @@
+import { ApiError, crashed } from './api.js';
+
 /** Builds an element. Text is always inserted as text, never as HTML. */
 export function h(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -13,39 +15,29 @@ export function h(tag, props = {}, ...children) {
   return node;
 }
 
-export class ApiError extends Error {
-  constructor(status, body) {
-    super(body.error ?? 'Something went wrong. Try again.');
-    this.status = status;
-    this.body = body;
+/** Sorts items into lists by what `keyOf` gives. Map.groupBy does this too, but phones from before 2024 don't have it. */
+export function groupBy(items, keyOf) {
+  const groups = new Map();
+  for (const item of items) {
+    const key = keyOf(item);
+    if (groups.has(key)) groups.get(key).push(item); else groups.set(key, [item]);
   }
+  return groups;
 }
 
-export async function api(path, { method = 'GET', body, timeout = 75_000 } = {}) {
-  let response;
-  try {
-    response = await fetch(`/api${path}`, {
-      method,
-      headers: body ? { 'Content-Type': 'application/json' } : undefined,
-      body: body && JSON.stringify(body),
-      signal: AbortSignal.timeout(timeout), // Long by default, because free hosting can take a minute to wake up.
-    });
-  } catch {
-    throw new ApiError(0, { error: 'Can’t reach the server. Check your internet connection and try again.' });
-  }
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new ApiError(response.status, data);
-  return data;
-}
+/** What went wrong, followed by its code, and the reference if there is one. */
+export const problemText = (error) => h('span', {}, error.message, ' ',
+  error.code && h('span', { class: 'error-code' }, error.ref ? `${error.code}, reference ${error.ref}` : error.code));
 
 let toastTimer;
-/** A short message at the bottom of the page. `tone` is success, warning or failed. */
+/** A short message, or an error, at the bottom of the page. `tone` is success, warning or failed. */
 export function toast(message, tone = 'success') {
   const box = document.getElementById('toast');
-  box.textContent = message;
-  box.className = `show ${tone}`;
+  const isError = message instanceof Error;
+  box.replaceChildren(isError ? problemText(message) : h('span', {}, message));
+  box.className = `show ${isError ? 'failed' : tone}`;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => box.classList.remove('show'), 5000);
+  toastTimer = setTimeout(() => box.classList.remove('show'), isError ? 9000 : 5000);
 }
 
 /** Runs an action with its button disabled, and shows any error in `errorBox` or a toast. */
@@ -53,14 +45,13 @@ export async function busy(button, action, errorBox) {
   if (button.disabled) return;
   button.disabled = true;
   button.setAttribute('aria-busy', 'true');
-  if (errorBox) errorBox.textContent = '';
+  errorBox?.replaceChildren();
   try {
     await action();
-  } catch (error) {
-    if (!(error instanceof ApiError)) console.error(error);
-    const message = error instanceof ApiError ? error.message : 'Something went wrong. Reload the page and try again.';
-    if (errorBox) errorBox.textContent = message;
-    else toast(message, 'failed');
+  } catch (thrown) {
+    const error = thrown instanceof ApiError ? thrown : await crashed(thrown);
+    if (errorBox) errorBox.replaceChildren(problemText(error));
+    else toast(error);
   } finally {
     button.disabled = false;
     button.removeAttribute('aria-busy');
@@ -89,7 +80,7 @@ export function setStatuses(statuses) {
 export const badge = (tone, label) => h('span', { class: `badge ${tone}` }, label);
 
 const STATUS_TONE = { new: 'info', delivered: 'success', cancelled: 'muted cancelled' };
-export const statusBadge = (key) => badge(STATUS_TONE[key] ?? 'neutral', STATUS[key]);
+export const statusBadge = (key) => badge(STATUS_TONE[key] ?? 'neutral', STATUS[key] ?? 'Being updated');
 
 /** The logo files are in public/brand. `logo-full` is the one with the tagline. */
 export const logo = (businessName, file = 'logo') =>
@@ -117,8 +108,17 @@ export const slipTotals = (items) => {
   return h('dl', { class: 'slip-totals' }, line('Total SKUs', items.length), line('Total quantity', totalQuantity(items)));
 };
 
-/** `after` goes below the button, for other ways to sign in. */
-export function signInPage({ businessName, title, intro, fields, action, button: label = 'Sign in', after }) {
+/** Who to ask when something goes wrong, as set on the Settings page. */
+export function helpLine({ phone, email } = {}, words = 'Need help?') {
+  if (!phone && !email) return '';
+  return h('p', { class: 'help-line' }, `${words} `,
+    phone && ['Call ', h('a', { href: `tel:${phone.replace(/[^\d+]/g, '')}` }, phone)], phone && email && ' or ',
+    email && [phone ? 'write to ' : 'Write to ', h('a', { href: `mailto:${email}` }, email)], '.');
+}
+
+/** `after` goes below the button, for other ways to sign in. `intro` can be an error. */
+export function signInPage({ businessName, title, intro, fields, action, button: label = 'Sign in', after, help }) {
+  document.getElementById('toast').classList.remove('show'); // Left over from the page before.
   const error = h('p', { class: 'error', role: 'alert' });
   const button = h('button', { class: 'button primary', type: 'submit' }, label);
   const form = h('form', {
@@ -127,6 +127,6 @@ export function signInPage({ businessName, title, intro, fields, action, button:
       event.preventDefault();
       busy(button, () => action(Object.fromEntries(new FormData(form))), error);
     },
-  }, logo(businessName, 'logo-full'), h('h1', {}, title), h('p', {}, intro), fields, error, button, after && h('div', { class: 'other-ways' }, after));
+  }, logo(businessName, 'logo-full'), h('h1', {}, title), h('p', {}, intro instanceof Error ? problemText(intro) : intro), fields, error, button, after && h('div', { class: 'other-ways' }, after), helpLine(help));
   return h('main', { class: 'sign-in-page' }, form);
 }

@@ -29,7 +29,7 @@ function readCookie(req, name) {
 }
 
 /** Blocks a key after too many failures. Kept in memory: a restart clears it. */
-function failureLimiter({ max, windowMs }) {
+export function failureLimiter({ max, windowMs }) {
   const seen = new Map();
   const live = (key) => {
     const entry = seen.get(key);
@@ -38,8 +38,10 @@ function failureLimiter({ max, windowMs }) {
   };
   return {
     check(key) {
-      if ((live(key)?.count ?? 0) >= max) {
-        throw new HttpError(429, 'Too many wrong attempts. Wait 15 minutes and try again.');
+      const entry = live(key);
+      if (entry?.count >= max) {
+        const left = Math.ceil((entry.until - Date.now()) / 60_000);
+        throw new HttpError('SIGN-03', `Too many wrong attempts. Try again in ${left} ${left === 1 ? 'minute' : 'minutes'}.`, { retryAfter: left * 60 });
       }
     },
     fail(key) {
@@ -74,7 +76,7 @@ export function createAuth({ db, settings, codes, log = console }) {
 
   async function hashAdminPassword(password) {
     if (typeof password !== 'string' || password.length < 10 || password.length > 200) {
-      throw new HttpError(400, 'Use at least 10 characters for the admin password.');
+      throw new HttpError('SIGN-07', 'Use at least 10 characters for the admin password.');
     }
     return hashPassword(password);
   }
@@ -111,7 +113,7 @@ export function createAuth({ db, settings, codes, log = console }) {
      * or the shops to choose from when the details fit more than one.
      */
     async signInRetailer(req, res, { login, password, chosenId }) {
-      if (!codes.ways().password) throw new HttpError(403, 'Passwords aren’t used here any more. Sign in with a code instead.');
+      if (!codes.ways().password) throw new HttpError('SIGN-04', 'Passwords aren’t used here any more. Sign in with a code instead.');
       const contact = codes.contactOf(login);
       const shops = await guarded(req, `retailer:${contact || login.toLowerCase()}`, async () => {
         const named = await db.get('SELECT * FROM retailers WHERE username = ? AND active = 1', [login]);
@@ -128,7 +130,7 @@ export function createAuth({ db, settings, codes, log = console }) {
         if (!possible.length) await passwordMatches(password, dummyHash);
         return right.length ? right : null;
       });
-      if (!shops) throw new HttpError(401, 'Those details don’t match. Check them and try again.');
+      if (!shops) throw new HttpError('SIGN-02', 'Those details don’t match. Check them and try again.');
       const retailer = chooseFrom(shops, chosenId);
       if (retailer) await startSession(req, res, 'retailer', retailer.id);
       return { retailer, shops };
@@ -137,12 +139,12 @@ export function createAuth({ db, settings, codes, log = console }) {
     /** Signs in with a one-time code. Returns the same as signInRetailer. */
     async signInWithCode(req, res, { id, code, chosenId }) {
       const contact = await guarded(req, '', () => codes.check(id, code));
-      if (!contact) throw new HttpError(401, 'That code isn’t right. Check it and try again.');
+      if (!contact) throw new HttpError('CODE-06', 'That code isn’t right. Check it and try again.');
       const shops = await codes.retailersWith(contact);
-      if (!shops.length) throw new HttpError(403, 'This account can’t sign in. Contact your supplier.');
+      if (!shops.length) throw new HttpError('SIGN-05', 'This account can’t sign in at the moment.');
       const retailer = chooseFrom(shops, chosenId);
       if (retailer) {
-        if (!(await codes.use(id))) throw new HttpError(401, 'That code has already been used. Ask for a new one.');
+        if (!(await codes.use(id))) throw new HttpError('CODE-08', 'That code has already been used. Ask for a new one.');
         await startSession(req, res, 'retailer', retailer.id);
       }
       return { retailer, shops };
@@ -153,7 +155,7 @@ export function createAuth({ db, settings, codes, log = console }) {
         const hash = await adminHash();
         return hash && passwordMatches(password, hash);
       });
-      if (!ok) throw new HttpError(401, 'That password isn’t right.');
+      if (!ok) throw new HttpError('SIGN-06', 'That password isn’t right.');
       await startSession(req, res, 'admin');
     },
 
@@ -173,18 +175,18 @@ export function createAuth({ db, settings, codes, log = console }) {
 
     async checkSetup(req, code) {
       const { needed, codeNeeded } = await this.setupState(req);
-      if (!needed) throw new HttpError(409, 'The portal is already set up. Reload the page to sign in.');
+      if (!needed) throw new HttpError('SIGN-09', 'The portal is already set up. Reload the page to sign in.');
       if (!codeNeeded) return;
       const ok = await guarded(req, 'setup', async () =>
         typeof code === 'string' && timingSafeEqual(sha256(code.trim()), sha256(setupCode)));
-      if (!ok) throw new HttpError(403, 'That setup code isn’t right. Copy it from the server’s log.');
+      if (!ok) throw new HttpError('SIGN-10', 'That setup code isn’t right. Copy it from the server’s log.');
     },
 
     async createAdmin(req, res, password) {
       const { rowsAffected } = await db.run(
         `INSERT INTO settings (key, value) VALUES ('adminPassword', ?) ON CONFLICT (key) DO NOTHING`,
         [await hashAdminPassword(password)]);
-      if (!rowsAffected) throw new HttpError(409, 'The portal is already set up. Reload the page to sign in.');
+      if (!rowsAffected) throw new HttpError('SIGN-09', 'The portal is already set up. Reload the page to sign in.');
       setupCode = '';
       await startSession(req, res, 'admin');
     },
@@ -193,7 +195,7 @@ export function createAuth({ db, settings, codes, log = console }) {
     async changeAdminPassword(req, res, current, next) {
       const ok = await guarded(req, 'admin', async () =>
         typeof current === 'string' && passwordMatches(current, await adminHash()));
-      if (!ok) throw new HttpError(403, 'Your current password isn’t right.');
+      if (!ok) throw new HttpError('SIGN-08', 'Your current password isn’t right.');
       await db.batch([
         { sql: `UPDATE settings SET value = ? WHERE key = 'adminPassword'`, args: [await hashAdminPassword(next)] },
         { sql: `DELETE FROM sessions WHERE role = 'admin'`, args: [] },
@@ -217,7 +219,7 @@ export function createAuth({ db, settings, codes, log = console }) {
          WHERE token_hash = ? AND role = 'retailer' AND expires_at > ? AND retailers.active = 1`,
         [tokenHash(token), new Date().toISOString()],
       ));
-      if (!req.retailer) throw new HttpError(401, 'Sign in to continue.');
+      if (!req.retailer) throw new HttpError('SIGN-01', 'You’ve been signed out. Sign in again to continue.');
       next();
     },
 
@@ -227,7 +229,8 @@ export function createAuth({ db, settings, codes, log = console }) {
         `SELECT role FROM sessions WHERE token_hash = ? AND role = 'admin' AND expires_at > ?`,
         [tokenHash(token), new Date().toISOString()],
       ));
-      if (!session) throw new HttpError(401, 'Sign in to continue.');
+      if (!session) throw new HttpError('SIGN-01', 'You’ve been signed out. Reload the page and sign in to continue.');
+      req.isAdmin = true;
       next();
     },
   };

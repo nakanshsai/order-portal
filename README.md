@@ -21,6 +21,7 @@ Everything in this table is in the admin area, and changes apply straight away.
 | --- | --- |
 | Admin password | Settings, Admin password |
 | Business name, sign-in message, time zone | Settings, Business |
+| The help phone and email shown on the sign-in page and on problem screens | Settings, Business |
 | Where orders are emailed, who they come from, the email key | Settings, Sending email |
 | Email subjects and message | Settings, Email wording |
 | How retailers sign in: codes by email or SMS, passwords, the code email's wording | Settings, Retailer sign-in |
@@ -73,6 +74,32 @@ While sending is off, the Emails page shows what each email would say. To turn i
 - **Your own mailbox (SMTP).** Google accounts need an App Password. Render's free plan blocks this, so use Resend there.
 
 If an email fails, the order is still saved. The admin area shows a warning, the portal retries for three days, and you can open the order and press **Send email**.
+
+## When something goes wrong
+
+Every problem has its own code, such as `NET-01` for no internet. The code is shown at the end of the message, so a retailer can read it out over the phone. **Help** in the admin area explains every code and says what to do.
+
+| Codes | About |
+| --- | --- |
+| `NET` | The internet connection |
+| `APP` | The browser or the page |
+| `SYS` | The server and database |
+| `SIGN`, `CODE` | Signing in, and one-time codes |
+| `ORD` | Orders |
+| `FORM`, `PROD`, `SHOP`, `IMP` | Forms, products, retailers and imports |
+| `SET`, `MAIL` | Settings and emails |
+
+**Without internet,** a retailer can keep filling in the slip, which is saved on their device. Orders can't be placed until the connection is back. The page then carries on by itself. The portal also opens without internet on a device that has opened it before, though products need a connection.
+
+**If the answer to an order gets lost,** pressing **Place order** again never counts the same slip twice. If the slip was changed in between, the portal says the first one went through and asks before placing a second.
+
+**Unexpected failures** also show a six-character reference. Find it under **Help**, Recent problems, and send its details to whoever looks after the portal. They are kept for 30 days.
+
+**Two people changing the same product, retailer or order:** the second one is told, and nothing is overwritten.
+
+To add a code, add it to `public/js/errors.js`. The server, the pages and the Help page all read that one list, and the tests fail if a code is missing from it or no longer used.
+
+**Browsers:** Chrome or Edge 92, Safari 15.4, Firefox 98, or newer. Older ones get a message asking the person to update.
 
 ## Put it online
 

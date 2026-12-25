@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { createClient } from '@libsql/client';
+import { HttpError } from './http.js';
 
 const SCHEMA = [
   // What the admin has chosen on the Settings page, and the scrambled admin password.
@@ -96,6 +97,16 @@ const SCHEMA = [
     pack_size TEXT NOT NULL DEFAULT '',
     mrp REAL
   )`,
+  // Unexpected errors, so the admin can look up a reference someone reads out. Kept for 30 days.
+  `CREATE TABLE IF NOT EXISTS problems (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ref TEXT NOT NULL,
+    code TEXT NOT NULL,
+    place TEXT NOT NULL DEFAULT '',
+    who TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  )`,
   `CREATE INDEX IF NOT EXISTS order_items_order ON order_items (order_id)`,
   `CREATE INDEX IF NOT EXISTS orders_retailer ON orders (retailer_id, id)`,
   `CREATE INDEX IF NOT EXISTS orders_date ON orders (order_date)`,
@@ -137,20 +148,84 @@ async function upgrade(client) {
   await client.batch(UNIQUE_CODES, 'write');
 }
 
-/** `url` is a local file (file:data/orders.db) or a hosted Turso address (libsql://...). */
-export async function openDb({ url, authToken }) {
-  if (url.startsWith('file:')) mkdirSync(dirname(url.slice('file:'.length)), { recursive: true });
-  const client = createClient({ url, authToken: authToken || undefined });
+/**
+ * The code for a database that can't be used at the moment, or an empty string if the error is
+ * about the statement itself, such as a code that's already taken.
+ */
+export function databaseProblem(error) {
+  const code = String(error?.code ?? '');
+  const message = String(error?.message ?? error);
+  if (code.startsWith('URL_')) return 'SYS-09';
+  if (/HTTP status 401/.test(message)) return 'SYS-07';
+  if (/HTTP status 40[34]/.test(message) || /BLOCKED|SQLITE_(FULL|READONLY|AUTH)/.test(code) || /operation was blocked/i.test(message)) return 'SYS-08';
+  const unreachable = /^(SERVER_ERROR|HRANA_|SQLITE_(BUSY|LOCKED|IOERR|CANTOPEN|PROTOCOL))/.test(code)
+    || /fetch failed|terminated|ConnectionFailed|database is locked/i.test(message)
+    || error instanceof SyntaxError // Something that isn't a database answered.
+    || ['TimeoutError', 'AbortError'].includes(error?.name);
+  return unreachable ? 'SYS-02' : '';
+}
+
+/** True when the request never reached the database, so sending it again can't do anything twice. */
+function neverArrived(error) {
+  for (let cause = error; cause; cause = cause.cause) {
+    if (['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'SQLITE_BUSY', 'UND_ERR_CONNECT_TIMEOUT'].includes(cause.code)) return true;
+  }
+  return false;
+}
+
+const TOO_LONG = 20_000;
+const WAITS = [250, 1000];
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+/** Fails after a while instead of leaving someone looking at a page that never answers. */
+async function inTime(work, ms) {
+  let timer;
+  const late = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error('The database took too long to answer.'), { name: 'TimeoutError' })), ms);
+  });
+  try { return await Promise.race([work, late]); } finally { clearTimeout(timer); }
+}
+
+/**
+ * Runs something on the database, trying again after a short hiccup. Reading is always safe to
+ * repeat. Saving is only repeated if the first try never arrived.
+ */
+async function attempt(work, { reading, tooLong }) {
+  for (let turn = 0; ; turn += 1) {
+    try {
+      return await inTime(work(), tooLong);
+    } catch (error) {
+      const code = databaseProblem(error);
+      if (!code) throw error;
+      if (code === 'SYS-02' && turn < WAITS.length && error.name !== 'TimeoutError' && (reading || neverArrived(error))) {
+        await sleep(WAITS[turn]);
+        continue;
+      }
+      const problem = new HttpError(code, 'The portal can’t reach its records right now. Wait a minute, then try again.', { retryAfter: 30 });
+      problem.cause = error;
+      throw problem;
+    }
+  }
+}
+
+/**
+ * `url` is a local file (file:data/orders.db) or a hosted Turso address (libsql://...). Tests can
+ * give their own `client`.
+ */
+export async function openDb({ url, authToken, client, tooLong = TOO_LONG }) {
+  if (url?.startsWith('file:')) mkdirSync(dirname(url.slice('file:'.length)), { recursive: true });
+  client ??= createClient({ url, authToken: authToken || undefined });
   await client.batch(SCHEMA, 'write');
   await upgrade(client);
 
   const plain = (result) => result.rows.map((row) => ({ ...row }));
+  const execute = (sql, args) => attempt(() => client.execute({ sql, args }), { reading: /^\s*SELECT\b/i.test(sql), tooLong });
   return {
-    all: async (sql, args = []) => plain(await client.execute({ sql, args })),
-    get: async (sql, args = []) => plain(await client.execute({ sql, args }))[0],
-    run: (sql, args = []) => client.execute({ sql, args }),
+    all: async (sql, args = []) => plain(await execute(sql, args)),
+    get: async (sql, args = []) => plain(await execute(sql, args))[0],
+    run: (sql, args = []) => execute(sql, args),
     /** Runs every statement, or none of them. */
-    batch: (statements) => client.batch(statements, 'write'),
+    batch: (statements) => attempt(() => client.batch(statements, 'write'), { reading: false, tooLong }),
     close: () => client.close(),
   };
 }

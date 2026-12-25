@@ -13,7 +13,8 @@ const SIZE = new RegExp(`(\\d+(?:\\.\\d+)?)\\s*(${Object.keys(UNITS).sort((a, b)
 export function words(text) {
   return String(text).toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
     .replace(SIZE, (match, number, unit) => ` ${Number(number)}${UNITS[unit]} `)
-    .split(/[^\p{L}\p{N}.]+|\.(?!\d)|(?<!\d)\./u).filter(Boolean);
+    .replace(/(^|\D)\.+/g, '$1 ') // A dot only counts between two digits, as in 1.5.
+    .split(/[^\p{L}\p{N}.]+|\.(?!\d)/u).filter(Boolean);
 }
 
 /** How a word sounds, so jeera and jira, or masoori and masuri, are the same. */

@@ -74,14 +74,14 @@ export function createCodes({ db, settings, mailer, makeSms = createSms, log = c
     const { email, sms } = ways();
     const label = email && sms ? 'Email or phone number' : email ? 'Email' : 'Phone number';
     const clean = text(typed, label, { max: 200, required: true });
-    if (!email && !sms) throw new HttpError(400, 'Codes aren’t being sent yet. Sign in with your password.');
+    if (!email && !sms) throw new HttpError('CODE-01', 'Codes aren’t being sent yet. Sign in with your password.');
     if (isEmail(clean)) {
-      if (!email) throw new HttpError(400, 'Enter your phone number. Codes are sent by SMS.');
+      if (!email) throw new HttpError('CODE-02', 'Enter your phone number. Codes are sent by SMS.');
       return contactOf(emailAddress(clean));
     }
-    if (!sms) throw new HttpError(400, 'Enter your email address. Codes are sent by email.');
+    if (!sms) throw new HttpError('CODE-03', 'Enter your email address. Codes are sent by email.');
     const contact = contactOf(clean);
-    if (!contact) throw new HttpError(400, `“${clean}” isn’t a complete phone number.`);
+    if (!contact) throw new HttpError('FORM-06', `“${clean}” isn’t a complete phone number.`);
     return contact;
   }
 
@@ -104,10 +104,10 @@ export function createCodes({ db, settings, mailer, makeSms = createSms, log = c
       const recent = await db.all('SELECT created_at FROM sign_in_codes WHERE contact = ? AND created_at > ? ORDER BY created_at DESC',
         [contact, ago(DAY)]);
       const wait = recent.length ? Date.parse(recent[0].created_at) + WAIT - Date.now() : 0;
-      if (wait > 0) throw new HttpError(429, `Wait ${Math.ceil(wait / SECOND)} seconds, then ask for another code.`);
+      if (wait > 0) throw new HttpError('CODE-04', `Wait ${Math.ceil(wait / SECOND)} seconds, then ask for another code.`, { retryAfter: Math.ceil(wait / SECOND) });
       for (const [period, max] of LIMITS) {
         if (recent.filter((row) => row.created_at > ago(period)).length >= max) {
-          throw new HttpError(429, `That’s too many codes. Try again ${period === DAY ? 'tomorrow' : 'in 15 minutes'}.`);
+          throw new HttpError('CODE-05', `That’s too many codes. Try again ${period === DAY ? 'tomorrow' : 'in 15 minutes'}.`);
         }
       }
 
@@ -142,7 +142,7 @@ export function createCodes({ db, settings, mailer, makeSms = createSms, log = c
         `UPDATE sign_in_codes SET attempts = attempts + 1
          WHERE id_hash = ? AND used_at = '' AND attempts < ? AND expires_at > ? RETURNING contact, code_hash`,
         [sha256(id), MAX_GUESSES, ago(0)]);
-      if (!row) throw new HttpError(401, 'That code has expired or was tried too many times. Ask for a new one.');
+      if (!row) throw new HttpError('CODE-07', 'That code has expired or was tried too many times. Ask for a new one.');
       if (!timingSafeEqual(Buffer.from(row.code_hash), Buffer.from(sha256(`${id}:${code}`)))) return null;
       // Right, so it isn't a guess. It can be needed again to choose between several shops.
       await db.run('UPDATE sign_in_codes SET attempts = 0 WHERE id_hash = ?', [sha256(id)]);
@@ -161,7 +161,7 @@ export function createCodes({ db, settings, mailer, makeSms = createSms, log = c
       try {
         await send(contact, newCode());
       } catch (error) {
-        throw new HttpError(502, String(error?.message ?? error).slice(0, 300));
+        throw new HttpError('CODE-09', String(error?.message ?? error).slice(0, 300));
       }
     },
 

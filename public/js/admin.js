@@ -1,5 +1,9 @@
-import { api, ApiError, badge, busy, field, formatDate, formatTime, h, logo, mrp, plural, productCode, setStatuses, signInPage, slipLines, slipTotals, STATUS, toast } from './common.js';
+import { api, ApiError, crashed } from './api.js';
+import { badge, busy, field, formatDate, formatTime, groupBy, h, logo, mrp, plural, problemText, productCode, setStatuses, signInPage, slipLines, slipTotals, STATUS, toast } from './common.js';
+import { ERRORS, GROUPS } from './errors.js';
 import { randomPassword } from './password.js';
+import { readList } from './read-list.js';
+import { open as openPage, rememberPortal, settled, showProblem, watch } from './screens.js';
 import { createSearch } from './search.js';
 
 const root = document.getElementById('app');
@@ -13,21 +17,23 @@ let businessName = '';
 let setup = { needed: false };
 let account = { emailMode: '', failedEmails: 0, failedCodes: { count: 0, error: '' }, signIn: {}, today: '' };
 let totalsDate = '';
+let justSignedIn = false;
 
 // ---- Shared pieces ----
 
 const warning = h('div', { role: 'status' });
+const codeMark = (code) => h('span', { class: 'error-code' }, code);
 
 /** Shown on every admin page while a new order's email hasn't reached you, or sign-in codes aren't going out. */
 function drawWarning() {
   const count = account.failedEmails;
   const codes = account.failedCodes;
   warning.replaceChildren(codes.count ? h('div', { class: 'notice alert failed' },
-    h('p', {}, h('b', {}, `${plural(codes.count, 'sign-in code')} couldn’t be sent today.`), ` ${codes.error}`),
+    h('p', {}, h('b', {}, `${plural(codes.count, 'sign-in code')} couldn’t be sent today.`), ` ${codes.error} `, codeMark('CODE-10')),
     h('a', { class: 'button', href: '#settings' }, 'Open settings')) : '',
   count ? h('div', { class: 'notice alert failed' },
     h('p', {}, h('b', {}, `The email for ${plural(count, 'new order')} failed.`),
-      ` ${count === 1 ? 'The order is' : 'The orders are'} saved here. The portal keeps retrying for three days.`),
+      ` ${count === 1 ? 'The order is' : 'The orders are'} saved here. The portal keeps retrying for three days. `, codeMark('MAIL-04')),
     h('button', { class: 'button', type: 'button', onclick: () => {
       Object.assign(filters, NO_FILTERS, { status: 'new', email: 'failed' });
       if (location.hash === '#orders') route(); else location.hash = '#orders';
@@ -46,7 +52,9 @@ function layout(current, ...content) {
       h('a', { class: 'brand', href: '#orders' }, logo(businessName)),
       h('nav', { 'aria-label': 'Main' },
         link('orders', 'Orders'), link('totals', 'Totals'), link('products', 'Products'), link('retailers', 'Retailers'), link('emails', 'Emails')),
-      h('div', { class: 'who' }, h('a', { class: 'text-button', href: '#settings', 'aria-current': current === 'settings' && 'page' }, 'Settings'), h('button', {
+      h('div', { class: 'who' },
+        h('a', { class: 'text-button', href: '#help', 'aria-current': current === 'help' && 'page' }, 'Help'),
+        h('a', { class: 'text-button', href: '#settings', 'aria-current': current === 'settings' && 'page' }, 'Settings'), h('button', {
         class: 'text-button', type: 'button',
         onclick: (event) => busy(event.currentTarget, async () => { await api('/admin/logout', { method: 'POST' }); showSignIn(); }),
       }, 'Sign out')))),
@@ -60,18 +68,39 @@ function openDialog(content, label) {
   return dialog;
 }
 
+/** A button that downloads a list. If that fails it says why, instead of saving the error as the file. */
+function downloadButton(label, path, name) {
+  const button = h('button', { class: 'button', type: 'button', onclick: () => busy(button, async () => {
+    const link = h('a', { href: URL.createObjectURL(await api(path(), { file: 'text/csv' })), download: name });
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+  }) }, label);
+  return button;
+}
+
 /** A form in a dialog. It closes only after `save` succeeds. `remove` adds a Delete button. */
 function formDialog({ title, fields, action, save, remove, danger }) {
   const error = h('p', { class: 'error', role: 'alert' });
   const button = h('button', { class: `button primary${danger ? ' danger' : ''}`, type: 'submit' }, action);
+  let typed = false;
+  let outOfDate = false;
   const form = h('form', {
     class: 'sheet',
+    oninput: () => { typed = true; },
     onsubmit: (event) => {
       event.preventDefault();
       busy(button, async () => {
         const values = Object.fromEntries(new FormData(form));
         for (const box of form.querySelectorAll('[type=checkbox]')) values[box.name] = box.checked;
-        const after = await save(values);
+        let after;
+        try {
+          after = await save(values);
+        } catch (problem) {
+          // Changed or deleted by someone else: the list behind this is old too.
+          if (problem.status === 409 || problem.status === 404) outOfDate = true;
+          throw problem;
+        }
+        outOfDate = false;
         dialog.close();
         await route();
         after?.();
@@ -82,14 +111,28 @@ function formDialog({ title, fields, action, save, remove, danger }) {
     remove && h('button', { class: 'text-button danger first', type: 'button', onclick: () => { dialog.close(); remove(); } }, 'Delete'),
     h('button', { class: 'button', type: 'button', onclick: () => dialog.close() }, 'Cancel'), button));
   const dialog = openDialog(form, title);
+  dialog.addEventListener('cancel', (event) => { // The Esc key, or Back on a phone.
+    if (button.disabled || (typed && !confirm('Close this without saving?'))) event.preventDefault();
+  });
+  dialog.addEventListener('close', () => { if (outOfDate) route(); });
   return form;
 }
 
 /** A dialog for pasting rows from a spreadsheet, or choosing a CSV file. */
 function importDialog({ title, intro, placeholder, save }) {
   const area = h('textarea', { id: 'f-table', name: 'table', rows: 9, required: true, spellcheck: 'false', placeholder });
-  const file = h('input', { id: 'f-file', type: 'file', accept: '.csv,.txt,text/csv', onchange: async () => { if (file.files[0]) area.value = await file.files[0].text(); } });
-  formDialog({ title, action: title, fields: [h('p', {}, intro), field('Your list', area), field('Or choose a CSV file', file)], save: ({ table }) => save(table) });
+  const file = h('input', { id: 'f-file', type: 'file', accept: '.csv,.txt,.xlsx,.xls,text/csv', onchange: async () => {
+    if (!file.files[0]) return;
+    const error = form.querySelector('.error');
+    error.replaceChildren();
+    try {
+      area.value = await readList(file.files[0]);
+    } catch (thrown) {
+      file.value = '';
+      error.replaceChildren(problemText(thrown instanceof ApiError ? thrown : await crashed(thrown)));
+    }
+  } });
+  const form = formDialog({ title, action: title, fields: [h('p', {}, intro), field('Your list', area), field('Or choose a CSV file', file)], save: ({ table }) => save(table) });
 }
 
 const input = (name, value = '', props = {}) => h('input', { id: `f-${name}`, name, value, autocomplete: 'off', ...props });
@@ -98,8 +141,7 @@ const checkbox = (name, label, checked) =>
 const option = (value, label) => h('option', { value }, label);
 
 /** Filters table rows as you type. `items` and `rows` are in the same order. */
-function searchBox(label, items, rows, { fields, after } = {}) {
-  const search = createSearch(items, fields);
+function searchBox(label, items, rows, { search = createSearch(items), after } = {}) {
   return h('input', { type: 'search', class: 'search', placeholder: label, 'aria-label': label, oninput: (event) => {
     const found = new Set(search(event.target.value));
     rows.forEach((row, index) => { row.hidden = !found.has(items[index]); });
@@ -115,7 +157,7 @@ function table(headings, rows) {
 /** A button that copies text and says so. */
 function copyButton(label, content) {
   const button = h('button', { class: 'button primary', type: 'button', onclick: async () => {
-    try { await navigator.clipboard.writeText(content); button.textContent = 'Copied'; } catch { toast('Couldn’t copy. Select the text and copy it yourself.', 'failed'); }
+    try { await navigator.clipboard.writeText(content); button.textContent = 'Copied'; } catch { toast(new ApiError('APP-04', 'Couldn’t copy. Select the text and copy it yourself.')); }
   } }, label);
   return button;
 }
@@ -136,7 +178,7 @@ function showSetup() {
       password('repeat', 'Repeat the password'),
     ],
     action: async ({ repeat, ...values }) => {
-      if (values.password !== repeat) throw new ApiError(400, { error: 'The two passwords don’t match.' });
+      if (values.password !== repeat) throw new ApiError('SIGN-11', 'The two passwords don’t match.');
       // A new portal starts in this computer's time zone. It can be changed in Settings.
       if (!businessName) values.timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
       await api('/admin/setup', { method: 'POST', body: values });
@@ -146,19 +188,26 @@ function showSetup() {
     },
   }));
   root.querySelector('input').focus();
+  settled();
 }
 
-function showSignIn() {
+function showSignIn(message) {
   for (const dialog of document.querySelectorAll('dialog')) dialog.close();
   if (setup.needed) return showSetup();
   root.replaceChildren(signInPage({
     businessName,
     title: 'Admin',
-    intro: `Manage orders, products and retailers for ${businessName}.`,
+    intro: message ?? `Manage orders, products and retailers for ${businessName}.`,
     fields: [field('Password', h('input', { id: 'password', name: 'password', type: 'password', required: true, autocomplete: 'current-password' }))],
-    action: async ({ password }) => { await api('/admin/login', { method: 'POST', body: { password } }); await route(); },
+    action: async ({ password }) => {
+      await api('/admin/login', { method: 'POST', body: { password } });
+      justSignedIn = true;
+      await route();
+      justSignedIn = false;
+    },
   }));
   document.getElementById('password').focus();
+  settled();
 }
 
 // ---- Orders ----
@@ -170,7 +219,7 @@ async function showOrders() {
   const [first, { retailers }] = await Promise.all([api(`/admin/orders?${query()}`), api('/admin/retailers')]);
 
   const list = h('tbody');
-  const csv = h('a', { class: 'button', href: `/api/admin/orders.csv?${query()}`, download: 'orders.csv' }, 'Download for Excel');
+  const csv = downloadButton('Download for Excel', () => `/admin/orders.csv?${query()}`, 'orders.csv');
   const empty = h('p', { class: 'empty' });
   const more = h('button', { class: 'button more', type: 'button', onclick: () => busy(more, () => load(list.lastElementChild.dataset.id)) }, 'Show older orders');
   let latest = 0;
@@ -181,12 +230,14 @@ async function showOrders() {
       onchange: async () => {
         select.disabled = true;
         try {
-          Object.assign(order, (await api(`/admin/orders/${order.id}`, { method: 'PATCH', body: { status: select.value } })).order);
+          Object.assign(order, (await api(`/admin/orders/${order.id}`, { method: 'PATCH', body: { status: select.value, was: order.status } })).order);
           toast(`Order ${order.number} marked ${STATUS[order.status].toLowerCase()}.`);
           await refreshAccount();
-        } catch (error) {
+        } catch (thrown) {
+          const error = thrown instanceof ApiError ? thrown : await crashed(thrown);
+          if (error.code === 'ORD-10') order.status = error.body.status; // What someone else has just set it to.
           select.value = order.status;
-          if (error.status === 401) showSignIn(); else toast(error.message, 'failed');
+          if (error.status === 401) showSignIn(signedOut()); else toast(error);
         }
         select.disabled = false;
       },
@@ -230,7 +281,7 @@ async function showOrders() {
       }, error) }, email?.status === 'sent' ? 'Send again' : 'Send email');
       return h('li', {},
         h('div', {}, h('b', {}, label), h('span', { class: `sub mail-${email?.status}` }, state),
-          email?.status === 'failed' && h('span', { class: 'sub' }, email.error)),
+          email?.status === 'failed' && h('span', { class: 'sub' }, `${email.error} `, codeMark('MAIL-04'))),
         account.emailMode !== 'preview' && send);
     }
 
@@ -268,7 +319,6 @@ async function showOrders() {
     control.id = `filter-${key}`;
     control.addEventListener('change', () => {
       filters[key] = control.value;
-      csv.href = `/api/admin/orders.csv?${query()}`;
       load().catch(handleError);
     });
     return field(label, control);
@@ -386,7 +436,7 @@ async function showProducts() {
         field('Ordered in', input('unit', product?.unit, { maxlength: 30 }), 'What a quantity of 1 means, for example pcs, pack or box of 12.'),
       ],
       save: async (values) => {
-        await api(product ? `/admin/products/${product.id}` : '/admin/products', { method: product ? 'PUT' : 'POST', body: values });
+        await api(product ? `/admin/products/${product.id}` : '/admin/products', { method: product ? 'PUT' : 'POST', body: { ...values, was: product } });
         return () => toast(product ? 'Changes saved.' : `${values.name} added.`);
       },
       remove: product && (() => confirmDelete([product])),
@@ -490,7 +540,7 @@ async function showProducts() {
   drawTicked();
   layout('products',
     h('div', { class: 'page-head' }, h('h1', {}, 'Products'), h('div', { class: 'actions' },
-      products.length > 0 && h('a', { class: 'button', href: '/api/admin/products.csv', download: 'products.csv' }, 'Download products'),
+      products.length > 0 && downloadButton('Download products', () => '/admin/products.csv', 'products.csv'),
       h('button', { class: 'button', type: 'button', onclick: importList }, 'Import products'),
       h('button', { class: 'button primary', type: 'button', onclick: () => edit() }, 'Add product'))),
     products.length
@@ -557,7 +607,7 @@ async function showRetailers() {
         retailer && checkbox('active', 'Allowed to sign in and order', retailer.active === 1),
       ],
       save: async (values) => {
-        const { username } = await api(retailer ? `/admin/retailers/${retailer.id}` : '/admin/retailers', { method: retailer ? 'PUT' : 'POST', body: values });
+        const { username } = await api(retailer ? `/admin/retailers/${retailer.id}` : '/admin/retailers', { method: retailer ? 'PUT' : 'POST', body: { ...values, was: retailer } });
         return () => (values.password || !retailer ? shareDetails({ ...values, username }) : toast('Changes saved.'));
       },
       remove: retailer && (() => formDialog({
@@ -613,11 +663,11 @@ async function showRetailers() {
 
   layout('retailers',
     h('div', { class: 'page-head' }, h('h1', {}, 'Retailers'), h('div', { class: 'actions' },
-      retailers.length > 0 && h('a', { class: 'button', href: '/api/admin/retailers.csv', download: 'retailers.csv' }, 'Download retailers'),
+      retailers.length > 0 && downloadButton('Download retailers', () => '/admin/retailers.csv', 'retailers.csv'),
       h('button', { class: 'button', type: 'button', onclick: importList }, 'Import retailers'),
       h('button', { class: 'button primary', type: 'button', onclick: () => edit() }, 'Add retailer'))),
     retailers.length
-      ? [searchBox('Search retailers', retailers, rows, { fields: [['name', 3], ['customer_code', 2], ['username', 2], ['email', 1], ['phone', 1], ['address', 1]] }),
+      ? [searchBox('Search retailers', retailers, rows, { search: createSearch(retailers, [['name', 3], ['customer_code', 2], ['username', 2], ['email', 1], ['phone', 1], ['address', 1]]) }),
         table(['Retailer', 'Customer code', 'Contact', 'Signs in with', 'Access', ''], rows)]
       : h('p', { class: 'empty' }, 'No retailers yet. Add them one at a time, or import your list from Excel. Then each one can sign in and order.'));
 }
@@ -663,12 +713,15 @@ async function showSettings() {
     settings.saved[name] && checkbox(`remove-${name}`, 'Delete the saved one', false),
   ];
 
-  const business = part('Business', 'The name is used in emails and the browser tab. The message is on the retailers’ sign-in page.', {
+  const business = part('Business', 'The name is used in emails and the browser tab. The message is on the retailers’ sign-in page. The help details are shown there too, and when something goes wrong.', {
     fields() {
-      const zones = new Set([settings.timeZone, ...Intl.supportedValuesOf('timeZone')]);
+      const zones = new Set([settings.timeZone, ...(Intl.supportedValuesOf?.('timeZone') ?? [])]);
       return [
         field('Business name', input('businessName', settings.businessName, { required: true, maxlength: 60 })),
         field('Sign-in message', input('signInMessage', settings.signInMessage, { required: true, maxlength: 200 })),
+        h('div', { class: 'pair' },
+          field('Help phone (optional)', input('helpPhone', settings.helpPhone, { type: 'tel', maxlength: 40 })),
+          field('Help email (optional)', input('helpEmail', settings.helpEmail, { type: 'email', maxlength: 200 }))),
         field('Time zone', h('select', { id: 'f-timeZone', name: 'timeZone', value: settings.timeZone }, [...zones].sort().map((zone) => option(zone, zone.replaceAll('_', ' ')))),
           'Decides the date on orders and daily totals.'),
       ];
@@ -795,7 +848,7 @@ async function showSettings() {
       ];
     },
     async save({ current, next, repeat }) {
-      if (next !== repeat) throw new ApiError(400, { error: 'The two new passwords don’t match.' });
+      if (next !== repeat) throw new ApiError('SIGN-11', 'The two new passwords don’t match.');
       await api('/admin/password', { method: 'POST', body: { current, next } });
     },
   });
@@ -803,20 +856,71 @@ async function showSettings() {
   layout('settings', h('div', { class: 'page-head' }, h('h1', {}, 'Settings')), business, email, wording, codes, testCode, orders, staying, password);
 }
 
+// ---- Help ----
+
+async function showHelp() {
+  const { problems } = await api('/admin/problems');
+  const list = Object.entries(ERRORS).map(([code, [, meaning, fix]]) => ({ code, group: GROUPS[code.split('-')[0]], meaning, fix }));
+  const rows = list.map((e) => h('tr', {},
+    h('td', { class: 'code nowrap' }, e.code), h('td', { class: 'wide' }, h('b', {}, e.meaning), h('span', { class: 'sub' }, e.fix))));
+  const groups = [...groupBy(list, (e) => e.group)].map(([name, errors]) => {
+    const grid = table(['Code', 'What it means and what to do'], errors.map((e) => rows[list.indexOf(e)]));
+    grid.classList.add('codes');
+    return h('section', { class: 'group' }, h('h3', {}, name), grid);
+  });
+  const byWords = createSearch(list, [['meaning', 2], ['fix', 1], ['group', 1]]);
+  /** A code, or the start of one, finds exactly that. Anything else is looked for in the explanations. */
+  function find(typed) {
+    const plain = (code) => code.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const start = plain(typed).replace(/^([A-Z]+)([1-9])$/, '$10$2'); // "ord 7" means ORD-07.
+    const codes = list.filter((e) => plain(e.code).startsWith(start));
+    return codes.length ? codes : byWords(typed);
+  }
+  const none = h('p', { class: 'empty', hidden: true }, 'No code fits. Try fewer words, or only the letters, such as ORD.');
+
+  function problem({ ref, code, place, who, detail, created_at: at }) {
+    const [summary] = detail.split('\n');
+    return h('details', { class: 'past' },
+      h('summary', {}, h('span', { class: 'serial' }, ref), h('span', { class: 'past-when' }, `${formatDate(at)}, ${formatTime(at)}`, h('span', { class: 'sub' }, summary)), codeMark(code)),
+      h('p', { class: 'slip-meta' }, [place, who].filter(Boolean).join(', ')),
+      h('pre', { class: 'details' }, detail),
+      h('div', { class: 'actions' }, copyButton('Copy details', `${code}, reference ${ref}\n${at}\n${place}\n${who}\n\n${detail}`)));
+  }
+
+  layout('help',
+    h('div', { class: 'page-head' }, h('h1', {}, 'Help')),
+    h('section', { class: 'group' }, h('h2', {}, 'Recent problems'),
+      h('p', { class: 'summary' }, 'Unexpected failures and outages from the last 30 days, newest first. When someone reads out a reference, find it here and send its details to whoever looks after the portal.'),
+      problems.length ? h('div', { class: 'past-list' }, problems.map(problem)) : h('p', { class: 'notice success' }, 'No problems in the last 30 days.')),
+    h('section', { class: 'group' }, h('h2', {}, 'Error codes'),
+      h('p', { class: 'summary' }, 'Every message about a problem ends with a code. Look it up here to see what it means and what to do.'),
+      searchBox('Search by code or words', list, rows, { search: find, after() {
+        for (const group of groups) group.hidden = !group.querySelector('tbody tr:not([hidden])');
+        none.hidden = groups.some((group) => !group.hidden);
+      } }),
+      h('div', { class: 'code-groups' }, groups), none));
+}
+
 // ---- Start ----
 
-function handleError(error) {
-  if (error.status === 401) return showSignIn();
-  layout('', h('p', { class: 'error' }, error.message),
-    h('button', { class: 'button more', type: 'button', onclick: () => location.reload() }, 'Try again'));
+const signedOut = () => new ApiError('SIGN-01', 'You’ve been signed out. Sign in to continue.');
+
+function handleError(error, carryOn = route) {
+  for (const dialog of document.querySelectorAll('dialog')) dialog.close();
+  if (error.status !== 401) return showProblem(error, { carryOn });
+  // The server accepted the sign-in, but the browser didn't keep it.
+  if (justSignedIn) return showSignIn(new ApiError('SIGN-12', 'Your browser isn’t keeping you signed in. Allow cookies for this site in its settings, then sign in again.'));
+  // Somebody who was at work gets told. A first visit just shows the sign-in page.
+  return showSignIn(root.querySelector('.top') ? signedOut() : undefined);
 }
 
 async function route() {
   try {
     await refreshAccount();
-    await ({ '#totals': showTotals, '#products': showProducts, '#retailers': showRetailers, '#emails': showEmails, '#settings': showSettings }[location.hash] ?? showOrders)();
+    await ({ '#totals': showTotals, '#products': showProducts, '#retailers': showRetailers, '#emails': showEmails, '#settings': showSettings, '#help': showHelp }[location.hash] ?? showOrders)();
+    settled();
   } catch (error) {
-    handleError(error);
+    await handleError(error);
   }
 }
 
@@ -825,13 +929,19 @@ window.addEventListener('hashchange', async () => {
   await route();
   window.scrollTo(0, 0);
 });
-try {
-  const [config, state] = await Promise.all([api('/config'), api('/admin/setup')]);
-  setup = state;
-  ({ businessName } = config);
-  setStatuses(config.statuses);
-  document.title = businessName ? `Admin, ${businessName}` : 'Admin';
+async function start() {
+  try {
+    const [config, state] = await Promise.all([api('/config'), api('/admin/setup')]);
+    setup = state;
+    ({ businessName } = config);
+    setStatuses(config.statuses);
+    rememberPortal(config);
+    document.title = businessName ? `Admin, ${businessName}` : 'Admin';
+  } catch (error) {
+    return handleError(error, start);
+  }
   if (setup.needed) showSetup(); else await route();
-} catch (error) {
-  handleError(error);
 }
+
+watch('Changes can’t be saved until you’re back online.');
+openPage(start);

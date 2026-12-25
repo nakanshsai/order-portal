@@ -9,6 +9,8 @@ const START = {
   businessName: '',
   timeZone: 'UTC',
   signInMessage: 'Sign in to place an order.',
+  helpPhone: '',
+  helpEmail: '',
 
   emailService: 'off',
   orderEmailTo: '',
@@ -62,16 +64,16 @@ const wording = (label, names, options) => (value) => {
   const clean = text(value, label, { max: 150, required: true, ...options });
   const unknown = [...clean.matchAll(/\{(\w*)\}/g)].find(([, name]) => !names.includes(name));
   if (unknown) {
-    throw new HttpError(400, `${label} can’t use ${unknown[0]}. Use ${names.map((name) => `{${name}}`).join(', ')}.`);
+    throw new HttpError('SET-01', `${label} can’t use ${unknown[0]}. Use ${names.map((name) => `{${name}}`).join(', ')}.`);
   }
   return clean;
 };
 
-const oneOf = (choices, message) => (value) => {
-  if (!choices.includes(value)) throw new HttpError(400, message);
+const oneOf = (choices, message, code = 'SET-02') => (value) => {
+  if (!choices.includes(value)) throw new HttpError(code, message);
   return value;
 };
-const yesNo = oneOf([true, false], 'Reload the page and try again.');
+const yesNo = oneOf([true, false], 'Reload the page and try again.', 'FORM-07');
 
 const CHECKS = {
   businessName: (value) => text(value, 'Business name', { max: 60, required: true }),
@@ -79,10 +81,19 @@ const CHECKS = {
     try {
       return new Intl.DateTimeFormat('en', { timeZone: text(value, 'Time zone', { required: true }) }) && value;
     } catch (error) {
-      throw error instanceof HttpError ? error : new HttpError(400, 'Choose a time zone from the list.');
+      throw error instanceof HttpError ? error : new HttpError('SET-02', 'Choose a time zone from the list.');
     }
   },
   signInMessage: (value) => text(value, 'Sign-in message', { max: 200, required: true }),
+  helpPhone(value) {
+    const clean = text(value, 'Help phone', { max: 40 });
+    if (clean && clean.replace(/\D/g, '').length < 6) throw new HttpError('FORM-06', `“${clean}” isn’t a complete phone number.`);
+    return clean;
+  },
+  helpEmail(value) {
+    const clean = text(value, 'Help email', { max: 200 });
+    return clean && emailAddress(clean);
+  },
 
   emailService: oneOf(['off', 'resend', 'smtp'], 'Choose how to send emails.'),
   orderEmailTo: (value) =>
@@ -109,7 +120,7 @@ const CHECKS = {
   msg91Template: (value) => text(value, 'MSG91 template ID', { max: 100 }),
   countryCode(value) {
     const clean = text(value, 'Country code', { max: 5, required: true }).replace(/^\+/, '');
-    if (!/^[1-9]\d{0,3}$/.test(clean)) throw new HttpError(400, 'Country code must be digits, such as 91.');
+    if (!/^[1-9]\d{0,3}$/.test(clean)) throw new HttpError('SET-03', 'Country code must be digits, such as 91.');
     return clean;
   },
   passwordSignIn: yesNo,
@@ -132,7 +143,7 @@ export async function openSettings(db) {
   const lastNumber = async () => (await db.get('SELECT COALESCE(MAX(number), 0) AS last FROM orders')).last;
 
   async function checkStatuses(list) {
-    if (!Array.isArray(list) || list.length > 12) throw new HttpError(400, 'Use at most 12 order steps.');
+    if (!Array.isArray(list) || list.length > 12) throw new HttpError('SET-04', 'Use at most 12 order steps.');
     const known = new Set(values.statuses.map((status) => status.key));
     const statuses = list.map((status) => ({
       key: known.has(status?.key) ? status.key : `step-${randomBytes(4).toString('hex')}`,
@@ -140,16 +151,16 @@ export async function openSettings(db) {
     }));
     const keys = statuses.map((status) => status.key);
     if (keys[0] !== 'new' || keys.at(-1) !== 'cancelled' || new Set(keys).size !== keys.length) {
-      throw new HttpError(400, 'Reload the page and try again.');
+      throw new HttpError('FORM-07', 'Reload the page and try again.');
     }
     if (new Set(statuses.map((status) => status.label.toLowerCase())).size !== statuses.length) {
-      throw new HttpError(400, 'Give each order step a different name.');
+      throw new HttpError('SET-05', 'Give each order step a different name.');
     }
     const used = await db.all('SELECT status, COUNT(*) AS count FROM orders GROUP BY status');
     const missing = used.find(({ status }) => !keys.includes(status));
     if (missing) {
       const { label } = values.statuses.find((status) => status.key === missing.status) ?? { label: missing.status };
-      throw new HttpError(409, `${missing.count} ${missing.count === 1 ? 'order is' : 'orders are'} marked ${label}. Change ${missing.count === 1 ? 'its' : 'their'} status first, or rename the step instead.`);
+      throw new HttpError('SET-06', `${missing.count} ${missing.count === 1 ? 'order is' : 'orders are'} marked ${label}. Change ${missing.count === 1 ? 'its' : 'their'} status first, or rename the step instead.`);
     }
     return statuses;
   }
@@ -168,7 +179,7 @@ export async function openSettings(db) {
     if (body.nextOrderNumber !== undefined) {
       const last = await lastNumber();
       const next = whole(body.nextOrderNumber, 'Next order number', { min: 1, max: 1_000_000_000 });
-      if (next <= last) throw new HttpError(400, `Next order number must be higher than ${last}, the last one used.`);
+      if (next <= last) throw new HttpError('SET-07', `Next order number must be higher than ${last}, the last one used.`);
       changes.orderNumberFrom = next;
     }
 
@@ -179,10 +190,10 @@ export async function openSettings(db) {
         [after.emailFrom, 'the address emails come from'],
         after.emailService === 'resend' ? [after.resendKey, 'the Resend API key'] : [after.smtpHost, 'the mail server'],
       ].find(([value]) => !value);
-      if (missing) throw new HttpError(400, `Add ${missing[1]}, or set sending to off.`);
+      if (missing) throw new HttpError('SET-08', `Add ${missing[1]}, or set sending to off.`);
     }
     if (after.smsService !== 'off' && !(after.msg91Key && after.msg91Template)) {
-      throw new HttpError(400, `Add the MSG91 ${after.msg91Key ? 'template ID' : 'auth key'}, or set SMS codes to off.`);
+      throw new HttpError('SET-09', `Add the MSG91 ${after.msg91Key ? 'template ID' : 'auth key'}, or set SMS codes to off.`);
     }
     return changes;
   }

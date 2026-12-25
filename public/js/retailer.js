@@ -1,4 +1,6 @@
-import { api, busy, field, formatDate, formatTime, h, logo, mrp, plural, productCode, setStatuses, signInPage, slipLines, slipTotals, statusBadge, toast, totalQuantity } from './common.js';
+import { api, ApiError } from './api.js';
+import { busy, field, formatDate, formatTime, groupBy, h, logo, mrp, plural, productCode, setStatuses, signInPage, slipLines, slipTotals, statusBadge, toast, totalQuantity } from './common.js';
+import { open, portal, rememberPortal, settled, showProblem, watch } from './screens.js';
 import { createSearch } from './search.js';
 
 const root = document.getElementById('app');
@@ -10,7 +12,13 @@ let maxQuantity = 0;
 let signIn = { email: false, sms: false, password: true };
 let retailer = null;
 let products = [];
-let draft = { quantities: new Map(), note: '', requestId: '' };
+// `requestId` marks one order, so sending it twice counts once. `unsure` is the mark of a try whose answer was lost.
+const emptyDraft = () => ({ quantities: new Map(), note: '', requestId: '', unsure: '' });
+let draft = emptyDraft();
+let canStore = true;
+let justSignedIn = false;
+/** Shows the slip again after it was changed in another tab. */
+let redraw = null;
 
 // ---- The unfinished slip is kept on this device, so closing the page loses nothing ----
 
@@ -25,16 +33,33 @@ function saveDraft() {
 function storeDraft() {
   try {
     localStorage.setItem(draftKey(), JSON.stringify({ ...draft, quantities: [...draft.quantities] }));
-  } catch { /* Private browsing: the slip just won't survive a reload. */ }
+  } catch {
+    if (canStore) toast(new ApiError('APP-05', 'This browser can’t save your slip. Keep this page open until you’ve placed the order.'));
+    canStore = false;
+  }
 }
 
 function loadDraft() {
-  draft = { quantities: new Map(), note: '', requestId: '' };
+  draft = emptyDraft();
   try {
     const saved = JSON.parse(localStorage.getItem(draftKey()));
-    if (saved) draft = { ...saved, quantities: new Map(saved.quantities) };
+    if (saved) draft = { ...draft, ...saved, quantities: new Map(saved.quantities.filter(([, qty]) => Number.isInteger(qty) && qty > 0)) };
   } catch { /* Unreadable: start with an empty slip. */ }
 }
+
+/** Whether any shop has an unfinished slip on this device, for when it isn't known yet who is signed in. */
+function hasSavedSlip() {
+  try {
+    return Object.keys(localStorage).some((key) => key.startsWith('slip:') && JSON.parse(localStorage.getItem(key))?.quantities?.length);
+  } catch { return false; }
+}
+
+// The same shop open in two tabs shares one slip, so an order placed in one can't be placed again from the other.
+window.addEventListener('storage', (event) => {
+  if (!retailer || event.key !== draftKey()) return;
+  loadDraft();
+  redraw?.();
+});
 
 /** Works without crypto.randomUUID, which browsers only offer on https and localhost. */
 function newRequestId() {
@@ -75,8 +100,9 @@ function showSignIn(message) {
 }
 
 function showForm(page) {
-  root.replaceChildren(signInPage({ businessName, title: 'Place your orders', ...page }));
+  root.replaceChildren(signInPage({ businessName, title: 'Place your orders', help: portal.help, ...page }));
   root.querySelector('input').focus();
+  settled();
 }
 const otherWay = (label, onclick) => h('button', { class: 'text-button', type: 'button', onclick }, label);
 
@@ -86,7 +112,9 @@ async function enter(send) {
   if (result.shops) return showShops(result.shops, (shop) => enter(() => send(shop)));
   ({ retailer } = result);
   loadDraft();
+  justSignedIn = true;
   await route();
+  justSignedIn = false;
 }
 
 function askForPassword({ message, login = '' } = {}) {
@@ -145,13 +173,18 @@ function showShops(shops, choose) {
       return h('li', {}, button);
     })), error)));
   root.querySelector('h1').focus();
+  settled();
 }
 
-function pageError(error) {
-  if (error.status === 401) return showSignIn('You’ve been signed out. Sign in to continue. Your slip is saved on this device.');
-  root.replaceChildren(retailer ? header() : '', h('main', { class: 'page' },
-    h('p', { class: 'error' }, error.message),
-    h('button', { class: 'button', type: 'button', onclick: () => location.reload() }, 'Try again')));
+function pageError(error, carryOn = route) {
+  redraw = null;
+  if (error.status === 401) {
+    // The server accepted the sign-in, but the browser didn't keep it.
+    if (justSignedIn) return showSignIn(new ApiError('SIGN-12', 'Your browser isn’t keeping you signed in. Allow cookies for this site in its settings, then sign in again.'));
+    return showSignIn(new ApiError('SIGN-01', 'You’ve been signed out. Sign in to continue. Your slip is saved on this device.'));
+  }
+  const slip = retailer ? draft.quantities.size : hasSavedSlip();
+  return showProblem(error, { carryOn, extra: slip ? 'Your slip is saved on this device.' : '' });
 }
 
 async function route() {
@@ -159,13 +192,34 @@ async function route() {
     if (location.hash === '#past') await showPast();
     else await showOrder();
     window.scrollTo(0, 0);
+    settled();
   } catch (error) {
-    pageError(error);
+    await pageError(error);
   }
 }
 
+/** The names, limits and ways to sign in, which the admin can change at any time. */
+async function loadConfig() {
+  const config = await api('/config');
+  ({ signInMessage, maxQuantity, signIn } = config);
+  businessName = config.businessName || 'Orders';
+  setStatuses(config.statuses);
+  rememberPortal(config);
+  document.title = businessName;
+}
+
+/** The products that can be ordered now. Notices if another shop has signed in on this browser meanwhile. */
+async function loadProducts() {
+  const [answer] = await Promise.all([api('/products'), loadConfig()]);
+  if (answer.retailer.id !== retailer.id) {
+    ({ retailer } = answer);
+    loadDraft();
+  }
+  return answer.products;
+}
+
 async function showOrder() {
-  ({ products } = await api('/products'));
+  products = await loadProducts();
   const available = new Set(products.map((p) => p.id));
   for (const id of draft.quantities.keys()) if (!available.has(id)) draft.quantities.delete(id);
 
@@ -177,6 +231,7 @@ async function showOrder() {
 
   function setQuantity(id, value, { fromInput = false } = {}) {
     const qty = Math.min(Math.max(value, 0), maxQuantity);
+    if (value > maxQuantity) toast(new ApiError('ORD-03', `You can order at most ${maxQuantity.toLocaleString('en-IN')} of one product.`));
     if (qty) draft.quantities.set(id, qty);
     else draft.quantities.delete(id);
     const input = inputs.get(id);
@@ -221,7 +276,7 @@ async function showOrder() {
   }
 
   const rows = new Map();
-  const groups = [...Map.groupBy(products, (p) => p.category || 'Other products')].map(([name, list]) =>
+  const groups = [...groupBy(products, (p) => p.category || 'Other products')].map(([name, list]) =>
     h('section', { class: 'group' }, h('h2', {}, name), h('ul', { class: 'products' }, list.map(productRow))));
   const finder = productFinder(products, {
     show(found) {
@@ -262,22 +317,53 @@ async function showOrder() {
   }
   slip.addEventListener('keydown', (event) => { if (event.key === 'Escape' && phone.matches) toggleSlip(false); });
 
+  redraw = () => {
+    for (const [id, input] of inputs) {
+      const qty = draft.quantities.get(id);
+      input.value = qty ?? '';
+      input.closest('.product')?.classList.toggle('chosen', Boolean(qty));
+    }
+    if (form.isConnected) {
+      note.value = draft.note;
+      drawSlip();
+    }
+  };
+
   async function placeOrder() {
     draft.requestId ||= newRequestId();
     storeDraft();
+    const wasOffline = navigator.onLine === false;
     const locked = [root.querySelector('.catalogue'), form];
     for (const part of locked) part.inert = true;
     const items = [...draft.quantities].map(([productId, qty]) => ({ productId, qty }));
     try {
-      const { order, copyTo } = await api('/orders', { method: 'POST', body: { requestId: draft.requestId, note: draft.note, items } });
-      draft = { quantities: new Map(), note: '', requestId: '' };
+      const { order, copyTo } = await api('/orders', { method: 'POST', repeat: true, body: {
+        requestId: draft.requestId, shop: retailer.id, note: draft.note, items,
+        earlier: draft.unsure && draft.unsure !== draft.requestId ? draft.unsure : undefined,
+      } });
+      draft = emptyDraft();
       storeDraft();
       showPlaced(order, copyTo);
     } catch (problem) {
-      if (problem.status === 401) return showSignIn('You’ve been signed out. Sign in and place the order again. Your slip is saved.');
+      if (problem.status === 401) return showSignIn(new ApiError('SIGN-01', 'You’ve been signed out. Sign in and place the order again. Your slip is saved.'));
+      if (problem.code === 'NET-01' && wasOffline) {
+        throw new ApiError('NET-01', 'No internet, so the order wasn’t sent. Your slip is saved. Place the order when you’re back online.');
+      }
+      if (problem.connection || problem.status >= 500) {
+        // It may or may not have arrived. Sending the same slip again is safe, and a changed one is checked against it.
+        draft.unsure = draft.requestId;
+        storeDraft();
+        throw new ApiError(problem.code, `We couldn’t confirm your order. ${problem.status ? 'Wait a minute, then press Place order once more.' : 'Press Place order once more when your connection is better.'} It won’t be counted twice.`, { status: problem.status, body: problem.body });
+      }
+      if (problem.code === 'ORD-07') {
+        draft.unsure = '';
+        storeDraft();
+      }
       for (const id of problem.body?.unavailable ?? []) {
+        if (!rows.has(id)) continue;
         setQuantity(id, 0);
         rows.get(id).remove();
+        inputs.delete(id);
         rows.delete(id);
         products = products.filter((p) => p.id !== id);
       }
@@ -330,7 +416,7 @@ function productFinder(list, { show, pick }) {
   const search = createSearch(list);
   /** A list to narrow the products by, or nothing when there's only one to choose from. */
   function chooser(key, label, all) {
-    const choices = [...Map.groupBy(list.filter((p) => p[key]), (p) => p[key])]
+    const choices = [...groupBy(list.filter((p) => p[key]), (p) => p[key])]
       .map(([name, items]) => ({ name, count: items.length })).sort((a, b) => a.name.localeCompare(b.name));
     const select = h('select', { id: `only-${key}`, onchange: () => apply() },
       h('option', { value: '' }, all), choices.map((c) => h('option', { value: c.name }, `${c.name} (${c.count})`)));
@@ -423,14 +509,16 @@ function productFinder(list, { show, pick }) {
 }
 
 async function showPast() {
+  const [{ orders }, current] = await Promise.all([api('/orders'), loadProducts()]);
   document.body.classList.remove('slip-open');
-  const [{ orders }, current] = await Promise.all([api('/orders'), api('/products')]);
-  const available = new Set(current.products.map((p) => p.id));
+  redraw = null;
+  const available = new Set(current.map((p) => p.id));
 
   function orderAgain(order) {
     if (draft.quantities.size && !confirm('Replace what’s on your current slip with this order?')) return;
     const items = order.items.filter((item) => available.has(item.product_id));
-    draft.quantities = new Map(items.map((item) => [item.product_id, item.qty]));
+    if (!items.length) return toast(new ApiError('ORD-04', `Nothing from order ${order.number} can be ordered any more.`));
+    draft.quantities = new Map(items.map((item) => [item.product_id, Math.min(item.qty, maxQuantity)]));
     saveDraft();
     const gone = order.items.length - items.length;
     if (gone) toast(`${plural(gone, 'product')} from order ${order.number} ${gone === 1 ? 'is' : 'are'} no longer available.`, 'warning');
@@ -454,17 +542,18 @@ async function showPast() {
 
 // ---- Start ----
 
-window.addEventListener('hashchange', () => { if (retailer) route(); });
-try {
-  const config = await api('/config');
-  ({ signInMessage, maxQuantity, signIn } = config);
-  businessName = config.businessName || 'Orders';
-  setStatuses(config.statuses);
-  document.title = businessName;
-  ({ retailer } = await api('/me'));
-  loadDraft();
+async function start() {
+  try {
+    await loadConfig();
+    ({ retailer } = await api('/me'));
+    loadDraft();
+  } catch (error) {
+    if (error.status === 401) return showSignIn();
+    return pageError(error, start);
+  }
   await route();
-} catch (error) {
-  if (error.status === 401) showSignIn();
-  else pageError(error);
 }
+
+window.addEventListener('hashchange', () => { if (retailer) route(); });
+watch('You can keep filling in your slip. It’s saved on this device.');
+open(start);
