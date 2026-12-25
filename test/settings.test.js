@@ -48,7 +48,7 @@ test('settings take effect at once, survive a restart, and never reveal keys', a
   const put = (body) => admin('PUT', '/api/admin/settings', body);
   await order({ CAKE: 1 });
   const { body } = await put({ businessName: 'BB Foods', signInMessage: 'Welcome', maxQuantity: '20', nextOrderNumber: '5000', orderSubject: '{business}: {retailer} #{number}', resendKey: 'secret-key' });
-  assert.deepEqual(body.settings.saved, { resendKey: true, smtpPassword: false });
+  assert.deepEqual(body.settings.saved, { resendKey: true, smtpPassword: false, msg91Key: false });
   assert.ok(!JSON.stringify(body).includes('secret-key'));
   const config = (await retailer('GET', '/api/config')).body;
   assert.deepEqual([config.businessName, config.signInMessage, config.maxQuantity], ['BB Foods', 'Welcome', 20]);
@@ -81,6 +81,12 @@ test('settings that would break the portal are refused, and nothing is saved', a
     [{ emailService: 'pigeon' }, /how to send/],
     [{ orderSubject: 'Order {price}' }, /can’t use \{price\}/],
     [{ maxQuantity: 0 }, /whole number from 1/],
+    [{ smsService: 'msg91' }, /Add the MSG91 auth key/],
+    [{ smsService: 'msg91', msg91Key: 'k' }, /Add the MSG91 template ID/],
+    [{ countryCode: 'IN' }, /Country code must be digits/],
+    [{ codeMinutes: 0 }, /whole number from 2/],
+    [{ codeSubject: '{number}' }, /can’t use \{number\}/],
+    [{ passwordSignIn: 'no' }, /Reload the page/],
     [{ businessName: 'Changed', maxQuantity: '2.5' }, /whole number/],
     [{ nextOrderNumber: 1001 }, /higher than 1001/],
     [{ adminDays: 0 }, /whole number/],

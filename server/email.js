@@ -13,8 +13,9 @@ function describe(order, items, { timeZone, title, intro = '', contact = [] }) {
   const date = placed.toLocaleDateString('en-GB', { timeZone, day: 'numeric', month: 'short', year: 'numeric' });
   const time = placed.toLocaleTimeString('en-GB', { timeZone, hour: 'numeric', minute: '2-digit', hour12: true });
   const { number } = order;
-  const units = items.reduce((sum, item) => sum + item.qty, 0);
-  const total = `${items.length} ${items.length === 1 ? 'product' : 'products'}, total quantity ${units}`;
+  const totals = [['Total SKUs', items.length], ['Total quantity', items.reduce((sum, item) => sum + item.qty, 0)]];
+  const code = (item) => item.sap_sku || item.sku;
+  const about = (item) => [code(item), item.pack_size, item.mrp && `MRP ₹${item.mrp.toLocaleString('en-IN')}`].filter(Boolean).join(', ');
 
   const text = [
     title,
@@ -22,16 +23,16 @@ function describe(order, items, { timeZone, title, intro = '', contact = [] }) {
     ...contact,
     ...(intro ? ['', intro] : []),
     '',
-    ...items.map((item) => `${item.name} (${item.sku}): ${item.qty}${item.unit ? ` ${item.unit}` : ''}`),
+    ...items.map((item) => `${item.name} (${code(item)}): ${item.qty}${item.unit ? ` ${item.unit}` : ''}`),
     '',
-    total,
+    ...totals.map(([label, value]) => `${label}: ${value}`),
     ...(order.note ? ['', `Note: ${order.note}`] : []),
   ].join('\n');
 
   const lines = (value) => escapeHtml(value).replaceAll('\n', '<br>');
   const cell = 'padding:9px 12px;border-bottom:1px solid #d6dad6;';
   const rows = items.map((item) => `<tr>
-<td style="${cell}">${escapeHtml(item.name)}<br><span style="color:#646b64;font-size:13px">${escapeHtml(item.sku)}</span></td>
+<td style="${cell}">${escapeHtml(item.name)}<br><span style="color:#646b64;font-size:13px">${escapeHtml(about(item))}</span></td>
 <td style="${cell}text-align:right;white-space:nowrap"><strong style="font-size:18px">${item.qty}</strong> ${escapeHtml(item.unit)}</td>
 </tr>`).join('\n');
 
@@ -44,7 +45,7 @@ ${intro ? `<p style="margin:16px 0 0">${lines(intro)}</p>` : ''}
 <table role="presentation" cellspacing="0" cellpadding="0" style="width:100%;border-collapse:collapse;margin:16px 0;border-top:2px solid #78c040">
 ${rows}
 </table>
-<p style="margin:0">${total}</p>
+${totals.map(([label, value]) => `<p style="margin:0">${label}: <strong>${value}</strong></p>`).join('\n')}
 ${order.note ? `<p style="margin:16px 0 0;padding:10px 12px;background:#f1f8e9"><strong>Note:</strong> ${lines(order.note)}</p>` : ''}
 </div>`;
 
@@ -63,7 +64,7 @@ export function buildOrderEmail(order, items, values) {
   const { text, html } = describe(order, items, {
     timeZone: values.timeZone,
     title: order.retailer_name,
-    contact: [order.retailer_phone, order.retailer_email, order.retailer_address].filter(Boolean),
+    contact: [order.customer_code && `Customer code ${order.customer_code}`, order.retailer_phone, order.retailer_email, order.retailer_address].filter(Boolean),
   });
   return { subject: fill(values.orderSubject, details(order, values)), text, html };
 }
@@ -76,6 +77,21 @@ export function buildCopyEmail(order, items, values) {
     intro: fill(values.copyMessage, details(order, values)),
   });
   return { subject: fill(values.copySubject, details(order, values)), text, html };
+}
+
+/** The email with a one-time code for signing in. */
+export function buildCodeEmail(code, values) {
+  const facts = { code, business: values.businessName, minutes: String(values.codeMinutes) };
+  const message = fill(values.codeMessage, facts);
+  return {
+    subject: fill(values.codeSubject, facts),
+    text: `${values.businessName}\n\n${code}\n\n${message}`,
+    html: `<div style="font-family:Montserrat,Arial,Helvetica,sans-serif;color:#282828;font-size:15px;line-height:1.45;max-width:560px">
+<p style="margin:0;font-size:22px;font-weight:bold">${escapeHtml(values.businessName)}</p>
+<p style="margin:16px 0;padding:14px 16px;background:#f1f8e9;font-size:30px;font-weight:bold;letter-spacing:6px">${code}</p>
+<p style="margin:0">${escapeHtml(message).replaceAll('\n', '<br>')}</p>
+</div>`,
+  };
 }
 
 /** Picks how email goes out: Resend's web API, an SMTP mailbox, or nowhere while sending is off. */
@@ -206,6 +222,13 @@ export function createMailer({ db, settings, makeTransport = createTransport, lo
     if (email) await deliver(email.id, { again: true });
   }
 
+  /** Sign-in codes aren't kept on the Emails page, and aren't retried: people just ask for another. */
+  async function sendCode(address, code) {
+    const transport = current();
+    if (transport.kind === 'preview') throw new Error('Sending email is off.');
+    await transport.send({ from: transport.from, to: [address], ...buildCodeEmail(code, settings.values) }, randomUUID());
+  }
+
   /** Retries unsent emails for three days, including any cut off by a restart. */
   async function retryDue() {
     const now = new Date().toISOString();
@@ -219,5 +242,5 @@ export function createMailer({ db, settings, makeTransport = createTransport, lo
     for (const { id } of due) await deliver(id);
   }
 
-  return { get kind() { return current().kind; }, show, deliverOrder, resend, retryDue };
+  return { get kind() { return current().kind; }, show, deliverOrder, resend, sendCode, retryDue };
 }

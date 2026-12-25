@@ -56,7 +56,7 @@ test('orders filter by date, retailer and status, and export to CSV safely', asy
 
   const csv = await admin('GET', '/api/admin/orders.csv?status=delivered');
   assert.match(csv.headers.get('content-disposition'), /orders\.csv/);
-  assert.match(csv.body, /1001,2026-01-05,Sharma Stores,Delivered,CAKE,Cake,2,pcs,"'=HYPERLINK/);
+  assert.match(csv.body, /1001,2026-01-05,,Sharma Stores,Delivered,,CAKE,Cake,,,,2,pcs,"'=HYPERLINK/);
   assert.ok(!csv.body.includes('MILK'));
 });
 

@@ -3,17 +3,19 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { randomPassword } from '../public/js/password.js';
 import { createAuth, hashPassword } from './auth.js';
+import { createCodes, phoneDigits } from './codes.js';
 import { parseTable, toCsv } from './csv.js';
 import { isUniqueError } from './db.js';
-import { emailAddress, HttpError, id, text } from './http.js';
+import { emailAddress, HttpError, id, price, text } from './http.js';
 
 const PUBLIC = fileURLToPath(new URL('../public/', import.meta.url));
 const PAGE = 100;
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
-export function createApp({ db, mailer, settings, log = console }) {
+export function createApp({ db, mailer, settings, makeSms, log = console }) {
   const app = express();
-  const auth = createAuth({ db, settings, log });
+  const codes = createCodes({ db, settings, mailer, makeSms, log });
+  const auth = createAuth({ db, settings, codes, log });
   const marks = (list) => list.map(() => '?').join(', ');
 
   const localDate = (date) => {
@@ -32,7 +34,9 @@ export function createApp({ db, mailer, settings, log = console }) {
   };
 
   app.disable('x-powered-by');
-  app.set('trust proxy', 1); // Hosting services put one proxy in front of the app.
+  // Render puts the visitor's own address first in the list its proxies send. Counting back from the
+  // end would give one of those proxies, and every shop would share one limit on wrong attempts.
+  app.set('trust proxy', true);
   app.use((req, res, next) => {
     res.set({
       'Content-Security-Policy':
@@ -61,7 +65,7 @@ export function createApp({ db, mailer, settings, log = console }) {
     if (!orders.length) return [];
     const ids = orders.map((order) => order.id);
     const [items, emails] = await Promise.all([
-      db.all(`SELECT order_id, product_id, sku, name, unit, qty FROM order_items
+      db.all(`SELECT order_id, product_id, sku, sap_sku, name, brand, pack_size, mrp, unit, qty FROM order_items
               WHERE order_id IN (${marks(ids)}) ORDER BY id`, ids),
       db.all(`SELECT order_id, kind, recipient, status, error FROM order_emails WHERE order_id IN (${marks(ids)})`, ids),
     ]);
@@ -81,23 +85,40 @@ export function createApp({ db, mailer, settings, log = console }) {
 
   api.get('/config', (req, res) => {
     const { businessName, signInMessage, statuses, maxQuantity } = settings.values;
-    res.json({ businessName, signInMessage, statuses, maxQuantity });
+    res.json({ businessName, signInMessage, statuses, maxQuantity, signIn: codes.ways() });
+  });
+
+  /** Who has signed in, or the shops to choose from when one owner has several. */
+  const signedIn = ({ retailer, shops }) => (retailer
+    ? { retailer: aboutRetailer(retailer) }
+    : { shops: shops.map(({ id, name, address, customer_code }) => ({ id, name, address, customer_code })) });
+  const aboutRetailer = ({ name, username, customer_code }) => ({ name, username, customer_code });
+  const readChoice = (value) => (value === undefined ? undefined : id(value));
+
+  api.post('/login/code', async (req, res) => res.json(await codes.request(req.body.contact)));
+
+  api.post('/login/code/check', async (req, res) => {
+    res.json(signedIn(await auth.signInWithCode(req, res, {
+      id: text(req.body.id, 'Code', { max: 100, required: true }),
+      code: text(req.body.code, 'Code', { max: 20, required: true }).replace(/\D/g, ''),
+      chosenId: readChoice(req.body.shop),
+    })));
   });
 
   api.post('/login', async (req, res) => {
-    const username = text(req.body.username, 'Username', { max: 80, required: true });
-    const password = text(req.body.password, 'Password', { max: 80, required: true });
-    const retailer = await auth.signInRetailer(req, res, username, password);
-    res.json({ retailer: { name: retailer.name, username: retailer.username } });
+    res.json(signedIn(await auth.signInRetailer(req, res, {
+      login: text(req.body.username, 'Username', { max: 200, required: true }),
+      password: text(req.body.password, 'Password', { max: 80, required: true }),
+      chosenId: readChoice(req.body.shop),
+    })));
   });
   api.post('/logout', auth.signOut('retailer'));
 
-  api.get('/me', auth.requireRetailer, (req, res) =>
-    res.json({ retailer: { name: req.retailer.name, username: req.retailer.username } }));
+  api.get('/me', auth.requireRetailer, (req, res) => res.json({ retailer: aboutRetailer(req.retailer) }));
 
   api.get('/products', auth.requireRetailer, async (req, res) => {
     res.json({ products: await db.all(
-      `SELECT id, sku, name, category, unit FROM products WHERE active = 1
+      `SELECT id, sku, sap_sku, name, brand, category, pack_size, mrp, unit FROM products WHERE active = 1
        ORDER BY category = '', category COLLATE NOCASE, name COLLATE NOCASE`) });
   });
 
@@ -138,7 +159,7 @@ export function createApp({ db, mailer, settings, log = console }) {
 
     const ids = [...quantities.keys()];
     const products = await db.all(
-      `SELECT id, sku, name, unit FROM products WHERE active = 1 AND id IN (${marks(ids)})
+      `SELECT id, sku, sap_sku, name, brand, pack_size, mrp, unit FROM products WHERE active = 1 AND id IN (${marks(ids)})
        ORDER BY category = '', category COLLATE NOCASE, name COLLATE NOCASE`, ids);
     if (products.length !== ids.length) {
       const found = new Set(products.map((p) => p.id));
@@ -152,15 +173,16 @@ export function createApp({ db, mailer, settings, log = console }) {
       await db.batch([
         {
           sql: `INSERT INTO orders (number, request_id, retailer_id, retailer_name, retailer_email, retailer_phone, retailer_address,
-                                    note, order_date, created_at)
-                VALUES ((SELECT MAX(?, COALESCE(MAX(number), 0) + 1) FROM orders), ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                                    customer_code, note, order_date, created_at)
+                VALUES ((SELECT MAX(?, COALESCE(MAX(number), 0) + 1) FROM orders), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           args: [orderNumberFrom, requestId, retailer.id, retailer.name, retailer.email, retailer.phone, retailer.address,
-            note, localDate(now), now.toISOString()],
+            retailer.customer_code, note, localDate(now), now.toISOString()],
         },
         ...products.map((product) => ({
-          sql: `INSERT INTO order_items (order_id, product_id, sku, name, unit, qty)
-                SELECT id, ?, ?, ?, ?, ? FROM orders WHERE request_id = ?`,
-          args: [product.id, product.sku, product.name, product.unit, quantities.get(product.id), requestId],
+          sql: `INSERT INTO order_items (order_id, product_id, sku, sap_sku, name, brand, pack_size, mrp, unit, qty)
+                SELECT id, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM orders WHERE request_id = ?`,
+          args: [product.id, product.sku, product.sap_sku, product.name, product.brand, product.pack_size, product.mrp, product.unit,
+            quantities.get(product.id), requestId],
         })),
         ...emails.map(([kind, recipient]) => ({
           sql: `INSERT INTO order_emails (order_id, kind, recipient, next_at)
@@ -208,35 +230,54 @@ export function createApp({ db, mailer, settings, log = console }) {
   admin.use(auth.requireAdmin);
   api.use('/admin', admin);
 
+  /** `message` is the problem to report if a code is already used, or a function given the database's error. */
   async function savingUnique(message, save) {
     try {
       return await save();
     } catch (error) {
-      if (isUniqueError(error)) throw new HttpError(409, message);
+      if (isUniqueError(error)) throw new HttpError(409, typeof message === 'function' ? message(error.message) : message);
       throw error;
     }
   }
 
-  /** Reads a list pasted from a spreadsheet, finding each column by its heading. */
-  function readTable({ table, headings, required, read, key }) {
+  const lower = (value) => value.toLowerCase();
+  /** Names are compared without capitals or extra spaces. */
+  const sameName = (value) => lower(value).replace(/\s+/g, ' ').trim();
+  const byField = (rows, field) => new Map(rows.filter((row) => row[field]).map((row) => [lower(row[field]), row]));
+
+  /**
+   * Reads a list pasted from a spreadsheet, finding each column by its heading. At least one of the
+   * `required` columns must be there, and no two rows can share a value in the `unique` ones.
+   */
+  function readTable({ table, headings, required, unique, read }) {
     if (typeof table !== 'string' || !table.trim()) throw new HttpError(400, 'Paste your list first.');
     const [header, ...rows] = parseTable(table);
     const column = Object.fromEntries(Object.entries(headings).map(([name, aliases]) =>
-      [name, header.findIndex((cell) => aliases.includes(cell.toLowerCase()))]));
-    if (required.some((name) => column[name] < 0)) {
-      throw new HttpError(400, `The first row must be headings, including ${required.map((name) => headings[name][0]).join(' and ')}.`);
+      [name, header.findIndex((cell) => aliases.includes(lower(cell).replace(/[^a-z0-9]+/g, ' ').trim()))]));
+    // Columns missing from the pasted list keep their current values.
+    const has = (name) => column[name] >= 0;
+    if (!required.some(has)) {
+      throw new HttpError(400, `The first row must be headings, including ${required.map((name) => headings[name][0]).join(' or ')}.`);
     }
     const seen = new Set();
     const list = [];
     // Downloads put ' in front of text that Excel would run as a formula.
-    const cellText = (cell) => (cell ?? '').replace(/^'(?=[=+\-@])/, '');
+    const cellText = (cell = '') => {
+      // Excel shows long codes and phone numbers this way, and copies them with digits missing.
+      if (/^\d(\.\d+)?E\+\d+$/i.test(cell)) {
+        throw new HttpError(400, `Excel has shortened a long number to ${cell}. Format that column as Text, enter the full number, and copy it again.`);
+      }
+      return cell.replace(/^'(?=[=+\-@])/, '');
+    };
     rows.forEach((row, index) => {
       if (row.every((cell) => !cell)) return;
       try {
-        const item = read(Object.fromEntries(Object.keys(headings).map((name) => [name, cellText(row[column[name]])])));
-        const unique = item[key].toLowerCase();
-        if (seen.has(unique)) throw new HttpError(400, `${item[key]} appears twice in this list.`);
-        seen.add(unique);
+        const item = read(Object.fromEntries(Object.keys(headings).map((name) => [name, cellText(row[column[name]])])), has);
+        for (const name of unique.filter((field) => item[field])) {
+          const value = `${name} ${lower(item[name])}`;
+          if (seen.has(value)) throw new HttpError(400, `${item[name]} appears twice in this list.`);
+          seen.add(value);
+        }
         list.push(item);
       } catch (error) {
         if (error instanceof HttpError) error.message = `Row ${index + 2}: ${error.message}`;
@@ -244,13 +285,12 @@ export function createApp({ db, mailer, settings, log = console }) {
       }
     });
     if (!list.length) throw new HttpError(400, 'There’s nothing below the heading row.');
-    // Columns missing from the pasted list keep their current values.
-    return { list, has: (name) => column[name] >= 0 };
+    return list;
   }
 
   /** Reads a Yes or No cell. Empty means "leave it as it is". */
   function readYesNo(value) {
-    const word = value.toLowerCase();
+    const word = lower(value);
     if (!word) return null;
     if (['yes', 'y', 'true', '1', 'active'].includes(word)) return 1;
     if (['no', 'n', 'false', '0', 'inactive'].includes(word)) return 0;
@@ -266,7 +306,9 @@ export function createApp({ db, mailer, settings, log = console }) {
     const { failed } = await db.get(
       `SELECT COUNT(*) AS failed FROM order_emails e JOIN orders o ON o.id = e.order_id
        WHERE e.kind = 'order' AND e.status = 'failed' AND o.status = 'new'`);
-    res.json({ emailMode: mailer.kind, failedEmails: failed, today: localDate(new Date()) });
+    res.json({
+      emailMode: mailer.kind, failedEmails: failed, failedCodes: await codes.failures(), signIn: codes.ways(), today: localDate(new Date()),
+    });
   });
 
   // -- Settings --
@@ -276,6 +318,11 @@ export function createApp({ db, mailer, settings, log = console }) {
   admin.put('/settings', async (req, res) => {
     await settings.save(await settings.check(req.body));
     res.json({ settings: await settings.view() });
+  });
+
+  admin.post('/test-code', async (req, res) => {
+    await codes.test(req.body.contact);
+    res.json({ ok: true });
   });
 
   admin.post('/password', async (req, res) => {
@@ -313,12 +360,17 @@ export function createApp({ db, mailer, settings, log = console }) {
   admin.get('/orders.csv', async (req, res) => {
     const { where, args } = orderFilter(req.query);
     const rows = await db.all(
-      `SELECT o.number, o.order_date, o.retailer_name, o.status, o.note, i.sku, i.name, i.unit, i.qty
+      // An order placed before its SAP codes were known shows the ones added since.
+      `SELECT o.number, o.order_date, o.retailer_name, o.status, o.note, i.sku, i.name, i.brand, i.pack_size, i.mrp, i.unit, i.qty,
+              COALESCE(NULLIF(i.sap_sku, ''), p.sap_sku, '') AS sap_sku,
+              COALESCE(NULLIF(o.customer_code, ''), r.customer_code, '') AS customer_code
        FROM (SELECT * FROM orders WHERE ${where.join(' AND ')}) o JOIN order_items i ON i.order_id = o.id
+       LEFT JOIN products p ON p.id = i.product_id LEFT JOIN retailers r ON r.id = o.retailer_id
        ORDER BY o.id, i.id`, args);
     sendCsv(res, 'orders.csv', [
-      ['Order', 'Date', 'Retailer', 'Status', 'SKU', 'Product', 'Quantity', 'Unit', 'Note'],
-      ...rows.map((r) => [r.number, r.order_date, r.retailer_name, statusLabel(r.status), r.sku, r.name, r.qty, r.unit, r.note]),
+      ['Order', 'Date', 'Customer code', 'Retailer', 'Status', 'SAP SKU ID', 'SKU', 'Product', 'Brand', 'Pack size', 'MRP', 'Quantity', 'Unit', 'Note'],
+      ...rows.map((r) => [r.number, r.order_date, r.customer_code, r.retailer_name, statusLabel(r.status), r.sap_sku, r.sku, r.name,
+        r.brand, r.pack_size, r.mrp ?? '', r.qty, r.unit, r.note]),
     ]);
   });
 
@@ -388,6 +440,7 @@ export function createApp({ db, mailer, settings, log = console }) {
     const date = req.query.date ? readDate(req.query.date) : localDate(new Date());
     const rows = await db.all(
       `SELECT o.id AS order_id, o.retailer_id, o.retailer_name, i.product_id, i.sku, i.name, i.unit, i.qty,
+              COALESCE(NULLIF(i.sap_sku, ''), p.sap_sku, '') AS sap_sku,
               COALESCE(p.category, '') AS product_category
        FROM orders o JOIN order_items i ON i.order_id = o.id LEFT JOIN products p ON p.id = i.product_id
        WHERE o.order_date = ? AND o.status != 'cancelled'
@@ -398,7 +451,7 @@ export function createApp({ db, mailer, settings, log = console }) {
       // Quantities in different units, such as pcs and box, can't be added together.
       const key = `${row.product_id} ${row.unit}`;
       if (!products.has(key)) {
-        products.set(key, { sku: row.sku, name: row.name, unit: row.unit, category: row.product_category, qty: 0, by: new Map() });
+        products.set(key, { sku: row.sku, sap_sku: row.sap_sku, name: row.name, unit: row.unit, category: row.product_category, qty: 0, by: new Map() });
       }
       const product = products.get(key);
       const buyer = product.by.get(row.retailer_id) ?? { name: row.retailer_name, qty: 0 };
@@ -418,10 +471,22 @@ export function createApp({ db, mailer, settings, log = console }) {
 
   const readProduct = (body) => ({
     sku: text(body.sku, 'SKU code', { max: 40, required: true }),
+    sap_sku: text(body.sap_sku, 'SAP SKU ID', { max: 40 }),
     name: text(body.name, 'Product name', { required: true }),
+    brand: text(body.brand, 'Brand', { max: 60 }),
     category: text(body.category, 'Category', { max: 60 }),
+    pack_size: text(body.pack_size, 'Pack size', { max: 40 }),
+    mrp: price(body.mrp, 'MRP'),
     unit: text(body.unit, 'Unit', { max: 30 }),
   });
+  /** A product without its own SKU code uses its SAP one. */
+  const withSku = (body) => ({ ...body, sku: body.sku || body.sap_sku });
+  const PRODUCT_FIELDS = ['sku', 'sap_sku', 'name', 'brand', 'category', 'pack_size', 'mrp', 'unit'];
+  const productValues = (p) => PRODUCT_FIELDS.map((field) => p[field]);
+  const INSERT_PRODUCT = `INSERT INTO products (${PRODUCT_FIELDS.join(', ')}, active) VALUES (${marks(PRODUCT_FIELDS)}, ?)`;
+  const UPDATE_PRODUCT = `UPDATE products SET ${PRODUCT_FIELDS.map((field) => `${field} = ?`).join(', ')}, active = COALESCE(?, active) WHERE id = ?`;
+  const productTaken = (p) => (problem) => (problem.includes('sap_sku')
+    ? `SAP SKU ID ${p.sap_sku} is already used by another product.` : `SKU code ${p.sku} is already used by another product.`);
 
   admin.get('/products', async (req, res) => {
     res.json({ products: await db.all(
@@ -431,23 +496,20 @@ export function createApp({ db, mailer, settings, log = console }) {
   admin.get('/products.csv', async (req, res) => {
     const products = await db.all(`SELECT * FROM products ORDER BY category = '', category COLLATE NOCASE, name COLLATE NOCASE`);
     sendCsv(res, 'products.csv', [
-      ['SKU', 'New SKU', 'Name', 'Category', 'Unit', 'Active'],
-      ...products.map((p) => [p.sku, '', p.name, p.category, p.unit, p.active ? 'Yes' : 'No']),
+      ['SKU', 'New SKU', 'SAP SKU ID', 'Name', 'Brand', 'Category', 'Pack size', 'MRP', 'Unit', 'Active'],
+      ...products.map((p) => [p.sku, '', p.sap_sku, p.name, p.brand, p.category, p.pack_size, p.mrp ?? '', p.unit, p.active ? 'Yes' : 'No']),
     ]);
   });
 
   admin.post('/products', async (req, res) => {
-    const p = readProduct(req.body);
-    await savingUnique(`SKU code ${p.sku} is already used by another product.`, () =>
-      db.run('INSERT INTO products (sku, name, category, unit) VALUES (?, ?, ?, ?)', [p.sku, p.name, p.category, p.unit]));
+    const p = readProduct(withSku(req.body));
+    await savingUnique(productTaken(p), () => db.run(INSERT_PRODUCT, [...productValues(p), 1]));
     res.status(201).json({ ok: true });
   });
 
   admin.put('/products/:id', async (req, res) => {
-    const p = readProduct(req.body);
-    const result = await savingUnique(`SKU code ${p.sku} is already used by another product.`, () =>
-      db.run('UPDATE products SET sku = ?, name = ?, category = ?, unit = ? WHERE id = ?',
-        [p.sku, p.name, p.category, p.unit, id(req.params.id)]));
+    const p = readProduct(withSku(req.body));
+    const result = await savingUnique(productTaken(p), () => db.run(UPDATE_PRODUCT, [...productValues(p), null, id(req.params.id)]));
     if (!result.rowsAffected) throw new HttpError(404, 'That product doesn’t exist.');
     res.json({ ok: true });
   });
@@ -466,57 +528,94 @@ export function createApp({ db, mailer, settings, log = console }) {
     res.json({ count: results.reduce((sum, result) => sum + result.rowsAffected, 0) });
   });
 
-  // Adds new SKUs and updates existing ones. Nothing is saved if any row has a problem.
+  /** Joins a sheet's "Pack Size" and "Pack UoM" cells the way they're printed on a pack: 0.15 and KG become 150 g. */
+  function packSize(size, unit) {
+    if (!size || !unit) return size;
+    const [name, smaller] = { kg: ['kg', 'g'], l: ['L', 'ml'] }[lower(unit)] ?? [unit];
+    const number = Number(size);
+    return smaller && number > 0 && number < 1 ? `${Math.round(number * 100_000) / 100} ${smaller}` : `${size} ${name}`;
+  }
+
+  /**
+   * Finds the row's product or retailer: by the portal's own code, or else by its SAP code, or
+   * else by name. A name only counts while the one here has no SAP code, or the row gives none.
+   * Products listed twice under one name take the SAP codes in turn. Shops never do, because two
+   * branches can share a name.
+   */
+  function findByCodes({ rows, own, sap, matched, twins = false }) {
+    const byOwn = byField(rows, own);
+    const bySap = byField(rows, sap);
+    const byName = Map.groupBy(rows, (row) => sameName(row.name));
+    return {
+      byOwn,
+      bySap,
+      find(ownCodes, sapCode, name) {
+        const codes = ownCodes.filter(Boolean);
+        let found = codes.map((code) => byOwn.get(lower(code))).find(Boolean);
+        if (!codes.length) {
+          found = bySap.get(lower(sapCode));
+          if (!found) {
+            const named = (byName.get(sameName(name)) ?? []).filter((row) => !sapCode || (!row[sap] && !matched.has(row.id)));
+            if (named.length > 1 && !(twins && sapCode)) throw new HttpError(400, `${named.length} here are called ${name}. Add their codes to the list, so the right one is updated.`);
+            [found] = named;
+          }
+        }
+        if (found && matched.has(found.id)) throw new HttpError(400, `${found[own]} appears twice in this list.`);
+        if (found) matched.add(found.id);
+        return found;
+      },
+    };
+  }
+
+  // Adds new products and updates existing ones. Nothing is saved if any row has a problem.
   admin.post('/products/import', async (req, res) => {
-    const bySku = new Map((await db.all('SELECT id, sku FROM products')).map((p) => [p.sku.toLowerCase(), p]));
     const matched = new Set();
-    const { list, has } = readTable({
+    const { byOwn, bySap, find } = findByCodes({ rows: await db.all('SELECT * FROM products'), own: 'sku', sap: 'sap_sku', matched, twins: true });
+    const list = readTable({
       table: req.body.table,
       headings: {
-        sku: ['sku', 'sku code', 'code', 'item code'],
+        name: ['name', 'product', 'product name', 'item', 'item name', 'description', 'material description', 'sku name', 'sku description'],
+        sap_sku: ['sap sku id', 'sap sku', 'sap sku code', 'sap id', 'sap code', 'sap material', 'sap material code', 'material', 'material code', 'material number', 'material no'],
+        sku: ['sku', 'sku code', 'sku id', 'code', 'item code'],
         newSku: ['new sku', 'new sku code', 'new code'],
-        name: ['name', 'product', 'product name', 'item'],
-        category: ['category', 'group'],
-        unit: ['unit', 'uom', 'pack'],
+        brand: ['brand', 'brand name'],
+        category: ['category', 'mc', 'mc name', 'mc description', 'merchandise category', 'material category', 'material group', 'group'],
+        pack_size: ['pack size', 'pack', 'size', 'packsize'],
+        pack_unit: ['pack uom', 'pack unit', 'pack size uom'],
+        mrp: ['mrp', 'mrp rs', 'mrp inr', 'mrp in rs'],
+        unit: ['unit', 'uom', 'order unit'],
         active: ['active', 'ordering'],
       },
-      required: ['sku', 'name'],
-      read(cells) {
-        const p = readProduct(cells);
-        const newSku = text(cells.newSku, 'New SKU', { max: 40 });
+      required: ['name', 'sap_sku', 'sku'],
+      unique: ['sku', 'sap_sku'],
+      read(cells, has) {
         // Also look for the new code, so importing the same list twice is harmless.
-        const current = bySku.get(p.sku.toLowerCase()) ?? bySku.get(newSku.toLowerCase());
-        if (current && matched.has(current.id)) throw new HttpError(400, `${current.sku} appears twice in this list.`);
-        if (current) matched.add(current.id);
-        return { ...p, sku: newSku || p.sku, active: readYesNo(cells.active), current };
+        const current = find([cells.sku, cells.newSku], cells.sap_sku, cells.name);
+        const given = Object.fromEntries(['sap_sku', 'name', 'brand', 'category', 'mrp', 'unit'].filter(has).map((name) => [name, cells[name]]));
+        if (has('pack_size')) given.pack_size = packSize(cells.pack_size, cells.pack_unit);
+        const sku = cells.newSku || cells.sku || current?.sku || cells.sap_sku;
+        if (!sku) throw new HttpError(400, `${cells.name || 'This product'} is new, so it needs a SAP SKU ID or an SKU code.`);
+        return { ...readProduct({ ...current, ...given, sku }), active: readYesNo(cells.active), current };
       },
-      key: 'sku',
     });
     if (list.length > 5000) throw new HttpError(400, 'Import at most 5,000 products at a time.');
-    for (const { sku, current } of list) {
-      const owner = bySku.get(sku.toLowerCase());
-      if (owner && owner !== current && !matched.has(owner.id)) {
-        throw new HttpError(409, `SKU code ${sku} is already used by another product.`);
+    for (const p of list) {
+      for (const [codes, field] of [[byOwn, 'sku'], [bySap, 'sap_sku']]) {
+        const owner = codes.get(lower(p[field]));
+        if (owner && owner !== p.current && !matched.has(owner.id)) throw new HttpError(409, productTaken(p)(field));
       }
     }
 
-    const columns = ['sku', 'name', 'category', 'unit'].filter(has);
     await savingUnique('Your products changed while importing. Import the list again.', () => db.batch([
       // Free the codes being changed first, so two products can swap codes.
-      ...list.filter((p) => p.current && p.current.sku !== p.sku).map((p) => ({
-        sql: 'UPDATE products SET sku = ? WHERE id = ?', args: [`changing-${p.current.id}-${randomUUID()}`, p.current.id],
+      ...list.filter(({ current, ...p }) => current && (current.sku !== p.sku || current.sap_sku !== p.sap_sku)).map(({ current }) => ({
+        sql: `UPDATE products SET sku = ?, sap_sku = '' WHERE id = ?`, args: [`changing-${current.id}-${randomUUID()}`, current.id],
       })),
       ...list.map((p) => (p.current
-        ? {
-          sql: `UPDATE products SET ${columns.map((name) => `${name} = ?`).join(', ')}, active = COALESCE(?, active) WHERE id = ?`,
-          args: [...columns.map((name) => p[name]), p.active, p.current.id],
-        }
-        : {
-          sql: 'INSERT INTO products (sku, name, category, unit, active) VALUES (?, ?, ?, ?, ?)',
-          args: [p.sku, p.name, p.category, p.unit, p.active ?? 1],
-        })),
+        ? { sql: UPDATE_PRODUCT, args: [...productValues(p), p.active, p.current.id] }
+        : { sql: INSERT_PRODUCT, args: [...productValues(p), p.active ?? 1] })),
     ]));
-    res.json({ count: list.length });
+    res.json({ count: list.length, added: list.filter((p) => !p.current).length });
   });
 
   // -- Retailers --
@@ -528,11 +627,16 @@ export function createApp({ db, mailer, settings, log = console }) {
     }
     const email = text(body.email, 'Email', { max: 200 });
     if (email) emailAddress(email);
+    const phone = text(body.phone, 'Phone', { max: 40 });
+    if (phone && !phoneDigits(phone, settings.values.countryCode)) {
+      throw new HttpError(400, `“${phone}” isn’t a complete phone number. Enter one number, such as 98200 00000.`);
+    }
     return {
       username,
       email,
-      name: text(body.name, 'Retailer name', { required: true }),
-      phone: text(body.phone, 'Phone', { max: 40 }),
+      phone,
+      name: text(body.name, 'Entity name', { required: true }),
+      customer_code: text(body.customer_code, 'Customer code', { max: 40 }),
       address: text(body.address, 'Address', { max: 300, multiline: true }),
     };
   };
@@ -541,32 +645,59 @@ export function createApp({ db, mailer, settings, log = console }) {
     if (password.length < 6) throw new HttpError(400, 'Password must be at least 6 characters.');
     return password;
   };
+  const RETAILER_FIELDS = ['name', 'customer_code', 'username', 'email', 'phone', 'address'];
+  const retailerValues = (r) => RETAILER_FIELDS.map((field) => r[field]);
   const insertRetailer = (r, passwordHash) => ({
-    sql: 'INSERT INTO retailers (name, username, password_hash, email, phone, address, active) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    args: [r.name, r.username, passwordHash, r.email, r.phone, r.address, r.active ?? 1],
+    sql: `INSERT INTO retailers (${RETAILER_FIELDS.join(', ')}, password_hash, active) VALUES (${marks(RETAILER_FIELDS)}, ?, ?)`,
+    args: [...retailerValues(r), passwordHash, r.active ?? 1],
+  });
+  const updateRetailer = (r, passwordHash, active, retailerId) => ({
+    sql: `UPDATE retailers SET ${RETAILER_FIELDS.map((field) => `${field} = ?`).join(', ')},
+          password_hash = COALESCE(?, password_hash), active = COALESCE(?, active) WHERE id = ?`,
+    args: [...retailerValues(r), passwordHash, active, retailerId],
   });
   const signOutEverywhere = (retailerId) => ({ sql: 'DELETE FROM sessions WHERE retailer_id = ?', args: [retailerId] });
+  const retailerTaken = (r) => (problem) => (problem.includes('customer_code')
+    ? `Customer code ${r.customer_code} is already used by another retailer.` : `Username ${r.username} is already used by another retailer.`);
+
+  /** A username for a retailer who wasn't given one: the customer code, or else the name. */
+  function makeUsername({ customer_code: code = '', name = '' }, taken) {
+    const start = lower(code || name).replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'shop';
+    let username = start;
+    for (let number = 2; taken.has(username); number += 1) username = `${start}-${number}`;
+    taken.add(username);
+    return username;
+  }
+  /** Whether a one-time code can reach this retailer, so they can do without a password. */
+  function canGetCodes({ email, phone }) {
+    const ways = codes.ways();
+    return Boolean((ways.email && email) || (ways.sms && phone));
+  }
 
   admin.get('/retailers', async (req, res) => {
-    res.json({ retailers: await db.all(
-      'SELECT id, name, username, email, phone, address, active FROM retailers ORDER BY active DESC, name COLLATE NOCASE') });
+    res.json({ signIn: codes.ways(), retailers: await db.all(
+      `SELECT id, name, customer_code, username, email, phone, address, active, password_hash != '' AS has_password
+       FROM retailers ORDER BY active DESC, name COLLATE NOCASE`) });
   });
 
   // Passwords are stored scrambled, so they can't be part of the list.
   admin.get('/retailers.csv', async (req, res) => {
     const retailers = await db.all('SELECT * FROM retailers ORDER BY name COLLATE NOCASE');
     sendCsv(res, 'retailers.csv', [
-      ['Name', 'Username', 'Email', 'Phone', 'Address', 'Active'],
-      ...retailers.map((r) => [r.name, r.username, r.email, r.phone, r.address, r.active ? 'Yes' : 'No']),
+      ['Name', 'Customer code', 'Username', 'Email', 'Phone', 'Address', 'Active'],
+      ...retailers.map((r) => [r.name, r.customer_code, r.username, r.email, r.phone, r.address, r.active ? 'Yes' : 'No']),
     ]);
   });
 
   admin.post('/retailers', async (req, res) => {
-    const r = readRetailer(req.body);
-    const passwordHash = await hashPassword(readPassword(req.body.password));
-    await savingUnique(`Username ${r.username} is already used by another retailer.`, () =>
-      db.batch([insertRetailer(r, passwordHash)]));
-    res.status(201).json({ ok: true });
+    const taken = new Set((await db.all('SELECT username FROM retailers')).map((r) => lower(r.username)));
+    const r = readRetailer({ ...req.body, username: req.body.username || makeUsername(req.body, taken) });
+    if (!req.body.password && !canGetCodes(r)) {
+      throw new HttpError(400, 'Add a password. A sign-in code can’t be sent to this retailer yet.');
+    }
+    const passwordHash = req.body.password ? await hashPassword(readPassword(req.body.password)) : '';
+    await savingUnique(retailerTaken(r), () => db.batch([insertRetailer(r, passwordHash)]));
+    res.status(201).json({ username: r.username });
   });
 
   admin.put('/retailers/:id', async (req, res) => {
@@ -574,17 +705,13 @@ export function createApp({ db, mailer, settings, log = console }) {
     const r = readRetailer(req.body);
     const active = req.body.active !== false;
     const passwordHash = req.body.password ? await hashPassword(readPassword(req.body.password)) : null;
-    const [result] = await savingUnique(`Username ${r.username} is already used by another retailer.`, () => db.batch([
-      {
-        sql: `UPDATE retailers SET name = ?, username = ?, email = ?, phone = ?, address = ?, active = ?,
-              password_hash = COALESCE(?, password_hash) WHERE id = ?`,
-        args: [r.name, r.username, r.email, r.phone, r.address, active ? 1 : 0, passwordHash, retailerId],
-      },
+    const [result] = await savingUnique(retailerTaken(r), () => db.batch([
+      updateRetailer(r, passwordHash, active ? 1 : 0, retailerId),
       // A new password, or blocking the retailer, signs out every phone and computer they use.
       ...(passwordHash || !active ? [signOutEverywhere(retailerId)] : []),
     ]));
     if (!result.rowsAffected) throw new HttpError(404, 'That retailer doesn’t exist.');
-    res.json({ ok: true });
+    res.json({ username: r.username });
   });
 
   // Their orders stay, because each order keeps its own copy of the retailer's details.
@@ -597,47 +724,63 @@ export function createApp({ db, mailer, settings, log = console }) {
     res.json({ ok: true });
   });
 
-  // Adds new usernames and updates existing ones. Nothing is saved if any row has a problem.
+  // Adds new retailers and updates existing ones. Nothing is saved if any row has a problem.
   admin.post('/retailers/import', async (req, res) => {
-    const { list, has } = readTable({
+    const matched = new Set();
+    const { byOwn, bySap, find } = findByCodes({
+      rows: await db.all('SELECT * FROM retailers'), own: 'username', sap: 'customer_code', matched,
+    });
+    const taken = new Set(byOwn.keys());
+    const list = readTable({
       table: req.body.table,
       headings: {
-        name: ['name', 'retailer', 'retailer name', 'shop', 'shop name'],
+        name: ['name', 'entity name', 'retailer entity name', 'retailer', 'retailer name', 'shop', 'shop name', 'customer', 'customer name'],
+        customer_code: ['customer code', 'sap customer code', 'sap customer id', 'sap code', 'customer id', 'customer no', 'customer number', 'sold to party', 'code'],
         username: ['username', 'user name', 'user', 'user id', 'login'],
         password: ['password'],
-        email: ['email', 'email address', 'e-mail'],
-        phone: ['phone', 'phone number', 'mobile', 'mobile number'],
+        email: ['email', 'email address', 'email id', 'e mail', 'mail id'],
+        phone: ['phone', 'phone number', 'phone no', 'mobile', 'mobile number', 'mobile no', 'contact number'],
         address: ['address'],
         active: ['active', 'access'],
       },
-      required: ['name', 'username'],
-      read: (cells) => ({ ...readRetailer(cells), password: cells.password && readPassword(cells.password), active: readYesNo(cells.active) }),
-      key: 'username',
+      required: ['name', 'customer_code', 'username'],
+      unique: ['username', 'customer_code'],
+      read(cells, has) {
+        const current = find([cells.username], cells.customer_code, cells.name);
+        const given = Object.fromEntries(['name', 'customer_code', 'email', 'phone', 'address'].filter(has).map((name) => [name, cells[name]]));
+        const username = cells.username || current?.username || makeUsername(cells, taken);
+        return {
+          ...readRetailer({ ...current, ...given, username: current?.username ?? username }),
+          password: cells.password && readPassword(cells.password), active: readYesNo(cells.active), current,
+        };
+      },
     });
+    for (const r of list) {
+      const owner = bySap.get(lower(r.customer_code));
+      if (owner && owner !== r.current && !matched.has(owner.id)) throw new HttpError(409, retailerTaken(r)('customer_code'));
+      // Someone who can't be sent a code needs a password to get in.
+      if (!r.current && !r.password && !canGetCodes(r)) r.password = randomPassword();
+    }
     // Scrambling passwords is slow on purpose, so a longer list could time out on a small server.
-    if (list.length > 200) throw new HttpError(400, 'Import at most 200 retailers at a time.');
+    if (list.filter((r) => r.password).length > 200) {
+      throw new HttpError(400, 'Import at most 200 retailers with passwords at a time. Retailers who sign in with a code don’t need one.');
+    }
+    if (list.length > 5000) throw new HttpError(400, 'Import at most 5,000 retailers at a time.');
 
-    const current = new Map((await db.all('SELECT id, username FROM retailers')).map((r) => [r.username.toLowerCase(), r.id]));
-    const columns = ['name', 'email', 'phone', 'address'].filter(has);
-    const credentials = [];
     const statements = await Promise.all(list.map(async (r) => {
-      const existingId = current.get(r.username.toLowerCase());
-      const password = r.password || (existingId ? '' : randomPassword());
-      const passwordHash = password ? await hashPassword(password) : null;
-      if (password) credentials.push({ name: r.name, username: r.username, password });
-      if (!existingId) return [insertRetailer(r, passwordHash)];
+      const passwordHash = r.password ? await hashPassword(r.password) : null;
+      if (!r.current) return [insertRetailer(r, passwordHash ?? '')];
       return [
-        {
-          sql: `UPDATE retailers SET ${columns.map((name) => `${name} = ?`).join(', ')},
-                password_hash = COALESCE(?, password_hash), active = COALESCE(?, active) WHERE id = ?`,
-          args: [...columns.map((name) => r[name]), passwordHash, r.active, existingId],
-        },
-        ...(passwordHash || r.active === 0 ? [signOutEverywhere(existingId)] : []),
+        updateRetailer(r, passwordHash, r.active, r.current.id),
+        ...(passwordHash || r.active === 0 ? [signOutEverywhere(r.current.id)] : []),
       ];
     }));
-    await savingUnique('One of these usernames was added while importing. Import the list again.', () => db.batch(statements.flat()));
-    credentials.sort((a, b) => a.name.localeCompare(b.name));
-    res.json({ count: list.length, credentials });
+    const freed = list.filter((r) => r.current?.customer_code && r.current.customer_code !== r.customer_code)
+      .map((r) => ({ sql: `UPDATE retailers SET customer_code = '' WHERE id = ?`, args: [r.current.id] }));
+    await savingUnique('Your retailers changed while importing. Import the list again.', () => db.batch([...freed, ...statements.flat()]));
+    const credentials = list.filter((r) => r.password).map(({ name, username, password }) => ({ name, username, password }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    res.json({ count: list.length, added: list.filter((r) => !r.current).length, credentials });
   });
 
   api.use((req, res) => res.status(404).json({ error: 'Not found.' }));

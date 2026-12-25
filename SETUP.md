@@ -44,13 +44,16 @@ Done when: you have the URL and the token.
 
 | Table | Holds | You fill it from |
 | --- | --- | --- |
-| `products` | Your SKUs | Products, by adding or importing |
-| `retailers` | Users: each shop's username and scrambled password | Retailers, by adding or importing |
+| `products` | Your SKUs, with SAP SKU ID, brand, category, pack size and MRP | Products, by adding or importing |
+| `retailers` | Each shop's entity name, customer code, email, phone, username and scrambled password | Retailers, by adding or importing |
 | `orders` | One row per order: number, shop, date, status, note | Orders placed by retailers |
 | `order_items` | The SKUs and quantities in each order | Orders placed by retailers |
 | `order_emails` | Each order's emails and whether they were sent | The portal |
 | `settings` | Everything on the Settings page, and your scrambled admin password | Settings |
 | `sessions` | Who is signed in | The portal |
+| `sign_in_codes` | One-time codes from the last day, scrambled | The portal |
+
+A portal that is already running gets new tables and columns by itself when a new version starts. Nothing in it is lost.
 
 ## 4. Render, which runs the website
 
@@ -75,6 +78,15 @@ The online portal starts empty, with its own settings.
 6. Sign in as that retailer in a private browser window and place an order.
 7. Check that the order arrived at the address orders go to, and that you got the retailer's copy. If either is missing, the admin area shows why.
 8. Add your real retailers and send each one their sign-in details.
+
+## 6. Sign-in codes by SMS
+
+Codes by email work after step 5, with nothing else to set up. For SMS, India's rules need some paperwork first, which can take one to two weeks:
+
+1. Register BrandBridge on a telecom operator's DLT portal, then register a sender ID and the wording of the message there.
+2. Sign up at [msg91.com](https://msg91.com) and add that sender ID and wording as an OTP template.
+3. In the portal, open **Settings**, then **Retailer sign-in**. Choose MSG91 and enter the auth key and template ID.
+4. Use **Test a sign-in code** with your own phone number. If it can't be sent, the reason is shown there.
 
 ## Later
 

@@ -1,6 +1,6 @@
 # Order portal
 
-Retailers sign in, type quantities next to your products and place the order. Each order is saved and emailed to you with the retailer, date and quantities.
+Retailers sign in with a one-time code or a password, find products by name, brand, category or code, type quantities and place the order. Each order is saved and emailed to you with the retailer, date and quantities.
 
 - Retailers use the main page, `/`
 - You manage everything else at `/admin`
@@ -23,14 +23,35 @@ Everything in this table is in the admin area, and changes apply straight away.
 | Business name, sign-in message, time zone | Settings, Business |
 | Where orders are emailed, who they come from, the email key | Settings, Sending email |
 | Email subjects and message | Settings, Email wording |
+| How retailers sign in: codes by email or SMS, passwords, the code email's wording | Settings, Retailer sign-in |
 | Order numbers, largest quantity, order steps | Settings, Orders |
 | How long people stay signed in | Settings, Staying signed in |
-| One product's SKU code, name, category or unit | Products, Edit |
+| One product's SAP SKU ID, name, brand, category (MC), pack size or MRP | Products, Edit |
 | Many products at once | Products, Download products, then Import products |
 | Which products can be ordered | Products, the switch beside each one, or tick several |
-| A retailer's name, username, password or contact details | Retailers, Edit |
+| A retailer's entity name, customer code, email, phone, username or password | Retailers, Edit |
+
+## Product and retailer masters
+
+Both can be filled from a list exported from SAP. Copy the rows with their headings, or save the sheet as CSV, and use **Import**. The columns can be in any order, and columns you leave out stay as they are. If any row has a problem, nothing is saved and the row is named.
+
+| Master | Headings it understands | How a row finds what's already here |
+| --- | --- | --- |
+| Products | SAP SKU ID, Name, Brand, MC (or Category), Pack size, MRP, Unit, Active | By SKU code or SAP SKU ID, or by the same name if there's no SAP SKU ID yet |
+| Retailers | Customer code, Entity name, Email, Phone, Address, Username, Password, Active | By username or customer code, or by the same name if there's no customer code yet |
+
+The Products page lists what is still missing, such as MRP or SAP SKU ID. Past orders keep the pack size and MRP they were placed with.
+
+Format long codes and phone numbers as Text in Excel before copying, or Excel shortens them. The import refuses shortened ones.
 
 **Changing many SKU codes:** choose **Download products** and open the file in Excel or Google Sheets. Type each new code under **New SKU**, leave the old code where it is, then import the file. Past orders keep the code they were placed with.
+
+## How retailers sign in
+
+- **With a code.** They type their email address or phone number and get a 6-digit code. Codes by email start as soon as emails are being sent. Codes by SMS need an account with MSG91 (see [SETUP.md](SETUP.md)). Settings, **Test a sign-in code** checks that they arrive.
+- **With a password,** and their username, email or phone number. You can switch this off once codes work. If no codes can be sent, passwords always work, so nobody is locked out.
+- One owner can have several shops with the same email or phone. They choose the shop after signing in.
+- Each code works once, for 10 minutes by default, and allows five tries.
 
 **Passwords** are stored scrambled, so nobody can look one up, but you can set a new one at any time.
 

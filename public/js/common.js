@@ -67,6 +67,10 @@ export async function busy(button, action, errorBox) {
   }
 }
 
+/** The code people know a product by: SAP's, or the portal's own until that has been added. */
+export const productCode = (item) => item.sap_sku || item.sku;
+export const mrp = (item) => (item.mrp ? `MRP ₹${item.mrp.toLocaleString('en-IN', { minimumFractionDigits: item.mrp % 1 ? 2 : 0 })}` : '');
+
 export const plural = (count, one, many = `${one}s`) => `${count.toLocaleString('en-IN')} ${count === 1 ? one : many}`;
 
 export const formatDate = (iso) =>
@@ -98,13 +102,23 @@ export function field(label, input, hint) {
     h('label', { for: input.id }, label), input, hint && h('p', { class: 'hint', id: hintId }, hint));
 }
 
-/** The product lines printed on a slip. */
-export const slipLines = (items) =>
+/** The product lines printed on a slip. `detailed` adds each product's code, pack size and MRP. */
+export const slipLines = (items, { detailed = false } = {}) =>
   h('ul', { class: 'slip-lines' }, items.map((item) =>
-    h('li', {}, h('span', { class: 'line-name' }, item.name),
+    h('li', {}, h('span', { class: 'line-name' }, item.name,
+      detailed && h('span', { class: 'sub' }, [productCode(item), item.pack_size, mrp(item)].filter(Boolean).join(', '))),
       h('span', { class: 'line-qty' }, h('b', {}, String(item.qty)), item.unit && ` ${item.unit}`))));
 
-export function signInPage({ businessName, title, intro, fields, action, button: label = 'Sign in' }) {
+export const totalQuantity = (items) => items.reduce((sum, item) => sum + item.qty, 0);
+
+/** How many different products are on a slip, and how much of everything together. */
+export const slipTotals = (items) => {
+  const line = (label, value) => h('div', {}, h('dt', {}, label), h('dd', {}, value.toLocaleString('en-IN')));
+  return h('dl', { class: 'slip-totals' }, line('Total SKUs', items.length), line('Total quantity', totalQuantity(items)));
+};
+
+/** `after` goes below the button, for other ways to sign in. */
+export function signInPage({ businessName, title, intro, fields, action, button: label = 'Sign in', after }) {
   const error = h('p', { class: 'error', role: 'alert' });
   const button = h('button', { class: 'button primary', type: 'submit' }, label);
   const form = h('form', {
@@ -113,6 +127,6 @@ export function signInPage({ businessName, title, intro, fields, action, button:
       event.preventDefault();
       busy(button, () => action(Object.fromEntries(new FormData(form))), error);
     },
-  }, logo(businessName, 'logo-full'), h('h1', {}, title), h('p', {}, intro), fields, error, button);
+  }, logo(businessName, 'logo-full'), h('h1', {}, title), h('p', {}, intro), fields, error, button, after && h('div', { class: 'other-ways' }, after));
   return h('main', { class: 'sign-in-page' }, form);
 }

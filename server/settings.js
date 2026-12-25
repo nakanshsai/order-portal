@@ -1,11 +1,14 @@
 import { randomBytes } from 'node:crypto';
 import { emailAddress, HttpError, text, whole } from './http.js';
 
+/** The first version's sign-in message, from when a password was the only way in. */
+const OLD_SIGN_IN_MESSAGE = 'Sign in with your username and password to place an order.';
+
 /** What a new portal starts with. The admin can change every one of these on the Settings page. */
 const START = {
   businessName: '',
   timeZone: 'UTC',
-  signInMessage: 'Sign in with your username and password to place an order.',
+  signInMessage: 'Sign in to place an order.',
 
   emailService: 'off',
   orderEmailTo: '',
@@ -19,6 +22,16 @@ const START = {
   orderSubject: 'Order {number} from {retailer}, {date}',
   copySubject: 'Your {business} order {number}, {date}',
   copyMessage: 'We’ve received this order from {retailer}. To change it, reply to this email.',
+
+  emailCodes: true, // Used once emails are being sent.
+  smsService: 'off',
+  msg91Key: '',
+  msg91Template: '',
+  countryCode: '91',
+  passwordSignIn: true,
+  codeMinutes: 10,
+  codeSubject: '{code} is your {business} sign-in code',
+  codeMessage: 'Enter this code to sign in. It works for {minutes} minutes. If you didn’t ask for it, you can ignore this email.',
 
   orderNumberFrom: 1001,
   maxQuantity: 9999,
@@ -36,22 +49,29 @@ const START = {
 };
 
 /** Never sent back to the browser. */
-const SECRETS = ['resendKey', 'smtpPassword'];
-const PLACEHOLDERS = ['number', 'retailer', 'date', 'business'];
+const SECRETS = ['resendKey', 'smtpPassword', 'msg91Key'];
+const ORDER_DETAILS = ['number', 'retailer', 'date', 'business'];
+const CODE_DETAILS = ['code', 'business', 'minutes'];
 
 /** Puts an order's details into wording such as "Order {number} from {retailer}". */
 export const fill = (wording, details) => wording.replace(/\{(\w+)\}/g, (match, name) => details[name] ?? match);
 
 export const splitAddresses = (list) => list.split(',').map((part) => part.trim()).filter(Boolean);
 
-const wording = (label, options) => (value) => {
+const wording = (label, names, options) => (value) => {
   const clean = text(value, label, { max: 150, required: true, ...options });
-  const unknown = [...clean.matchAll(/\{(\w*)\}/g)].find(([, name]) => !PLACEHOLDERS.includes(name));
+  const unknown = [...clean.matchAll(/\{(\w*)\}/g)].find(([, name]) => !names.includes(name));
   if (unknown) {
-    throw new HttpError(400, `${label} can’t use ${unknown[0]}. Use ${PLACEHOLDERS.map((name) => `{${name}}`).join(', ')}.`);
+    throw new HttpError(400, `${label} can’t use ${unknown[0]}. Use ${names.map((name) => `{${name}}`).join(', ')}.`);
   }
   return clean;
 };
+
+const oneOf = (choices, message) => (value) => {
+  if (!choices.includes(value)) throw new HttpError(400, message);
+  return value;
+};
+const yesNo = oneOf([true, false], 'Reload the page and try again.');
 
 const CHECKS = {
   businessName: (value) => text(value, 'Business name', { max: 60, required: true }),
@@ -64,10 +84,7 @@ const CHECKS = {
   },
   signInMessage: (value) => text(value, 'Sign-in message', { max: 200, required: true }),
 
-  emailService(value) {
-    if (!['off', 'resend', 'smtp'].includes(value)) throw new HttpError(400, 'Choose how to send emails.');
-    return value;
-  },
+  emailService: oneOf(['off', 'resend', 'smtp'], 'Choose how to send emails.'),
   orderEmailTo: (value) =>
     splitAddresses(text(value, 'Send orders to', { max: 500 })).map((address) => emailAddress(address)).join(', '),
   emailFrom(value) {
@@ -82,9 +99,23 @@ const CHECKS = {
   smtpUser: (value) => text(value, 'Mailbox username', { max: 200 }),
   smtpPassword: (value) => text(value, 'Mailbox password', { max: 200 }),
 
-  orderSubject: wording('Subject of the order email'),
-  copySubject: wording('Subject of the retailer’s copy'),
-  copyMessage: wording('Message in the retailer’s copy', { max: 1000, multiline: true }),
+  orderSubject: wording('Subject of the order email', ORDER_DETAILS),
+  copySubject: wording('Subject of the retailer’s copy', ORDER_DETAILS),
+  copyMessage: wording('Message in the retailer’s copy', ORDER_DETAILS, { max: 1000, multiline: true }),
+
+  emailCodes: yesNo,
+  smsService: oneOf(['off', 'msg91'], 'Choose how to send SMS codes.'),
+  msg91Key: (value) => text(value, 'MSG91 auth key', { max: 200 }),
+  msg91Template: (value) => text(value, 'MSG91 template ID', { max: 100 }),
+  countryCode(value) {
+    const clean = text(value, 'Country code', { max: 5, required: true }).replace(/^\+/, '');
+    if (!/^[1-9]\d{0,3}$/.test(clean)) throw new HttpError(400, 'Country code must be digits, such as 91.');
+    return clean;
+  },
+  passwordSignIn: yesNo,
+  codeMinutes: (value) => whole(value, 'Minutes a code works', { min: 2, max: 60 }),
+  codeSubject: wording('Subject of the code email', CODE_DETAILS),
+  codeMessage: wording('Message in the code email', CODE_DETAILS, { max: 1000, multiline: true }),
 
   maxQuantity: (value) => whole(value, 'Largest quantity', { min: 1, max: 1_000_000 }),
   retailerDays: (value) => whole(value, 'Days retailers stay signed in', { min: 1, max: 365 }),
@@ -94,7 +125,9 @@ const CHECKS = {
 export async function openSettings(db) {
   const saved = await db.all('SELECT key, value FROM settings');
   let values = { ...START };
-  for (const { key, value } of saved) if (key in START) values[key] = JSON.parse(value);
+  for (const { key, value } of saved) {
+    if (key in START && value !== JSON.stringify(OLD_SIGN_IN_MESSAGE)) values[key] = JSON.parse(value);
+  }
 
   const lastNumber = async () => (await db.get('SELECT COALESCE(MAX(number), 0) AS last FROM orders')).last;
 
@@ -147,6 +180,9 @@ export async function openSettings(db) {
         after.emailService === 'resend' ? [after.resendKey, 'the Resend API key'] : [after.smtpHost, 'the mail server'],
       ].find(([value]) => !value);
       if (missing) throw new HttpError(400, `Add ${missing[1]}, or set sending to off.`);
+    }
+    if (after.smsService !== 'off' && !(after.msg91Key && after.msg91Template)) {
+      throw new HttpError(400, `Add the MSG91 ${after.msg91Key ? 'template ID' : 'auth key'}, or set SMS codes to off.`);
     }
     return changes;
   }

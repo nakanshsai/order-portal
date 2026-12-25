@@ -11,13 +11,13 @@ export const ADMIN_PASSWORD = 'test-admin-password';
 export const quiet = { error() {}, warn() {}, log() {} };
 
 /** Starts the real app on a free port with its own empty database. `realEmail` sends as the settings say. */
-export async function startApp(t, { transport, realEmail = false, setUp = true, log = quiet } = {}) {
+export async function startApp(t, { transport, makeSms, realEmail = false, setUp = true, log = quiet } = {}) {
   const sent = [];
   transport ??= { kind: 'smtp', to: ['owner@example.test'], send: async (message) => { sent.push(message); } };
   const db = await openDb({ url: `file:${join(mkdtempSync(join(tmpdir(), 'orders-')), 'test.db').replaceAll('\\', '/')}` });
   const settings = await openSettings(db);
   const mailer = createMailer({ db, settings, makeTransport: realEmail ? createTransport : () => transport, log });
-  const app = createApp({ db, mailer, settings, log });
+  const app = createApp({ db, mailer, settings, makeSms, log });
   const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
   t.after(() => { server.closeAllConnections(); server.close(); db.close(); });
   const base = `http://127.0.0.1:${server.address().port}`;

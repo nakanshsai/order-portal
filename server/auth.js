@@ -59,7 +59,11 @@ function isThisComputer(req) {
     && !req.headers['x-forwarded-for'] && !req.headers.forwarded;
 }
 
-export function createAuth({ db, settings, log = console }) {
+/** The shop to sign in to, or null when there are several and none has been chosen yet. */
+const chooseFrom = (retailers, chosenId) =>
+  (retailers.length === 1 ? retailers[0] : retailers.find((retailer) => retailer.id === chosenId)) ?? null;
+
+export function createAuth({ db, settings, codes, log = console }) {
   const byAddress = failureLimiter({ max: 30, windowMs: 15 * 60 * 1000 });
   const byAccount = failureLimiter({ max: 10, windowMs: 15 * 60 * 1000 });
   let dummyHash;
@@ -91,8 +95,9 @@ export function createAuth({ db, settings, log = console }) {
     res.cookie(cookieName(role), token, { ...cookieOptions(req), maxAge });
   }
 
+  /** Limits wrong attempts per visitor, and per account unless `account` is empty. */
   async function guarded(req, account, attempt) {
-    const keys = [[byAddress, `ip:${req.ip}`], [byAccount, `account:${account}`]];
+    const keys = [[byAddress, `ip:${req.ip}`], ...(account ? [[byAccount, `account:${account}`]] : [])];
     for (const [limiter, key] of keys) limiter.check(key);
     const result = await attempt();
     if (!result) for (const [limiter, key] of keys) limiter.fail(key);
@@ -101,17 +106,46 @@ export function createAuth({ db, settings, log = console }) {
   }
 
   return {
-    async signInRetailer(req, res, username, password) {
-      const retailer = await guarded(req, `retailer:${username.toLowerCase()}`, async () => {
-        const found = await db.get('SELECT * FROM retailers WHERE username = ? AND active = 1', [username]);
-        // Do the same work for an unknown username, so timing doesn't reveal which exist.
+    /**
+     * Signs in with a password and a username, email address or phone number. Returns the retailer,
+     * or the shops to choose from when the details fit more than one.
+     */
+    async signInRetailer(req, res, { login, password, chosenId }) {
+      if (!codes.ways().password) throw new HttpError(403, 'Passwords aren’t used here any more. Sign in with a code instead.');
+      const contact = codes.contactOf(login);
+      const shops = await guarded(req, `retailer:${contact || login.toLowerCase()}`, async () => {
+        const named = await db.get('SELECT * FROM retailers WHERE username = ? AND active = 1', [login]);
+        const others = contact ? await codes.retailersWith(contact) : [];
+        const possible = [...(named ? [named] : []), ...others.filter((retailer) => retailer.id !== named?.id)]
+          .filter((retailer) => retailer.password_hash).slice(0, 10);
+        const right = [];
+        for (const retailer of possible) {
+          if (await passwordMatches(password, retailer.password_hash)) right.push(retailer);
+          if (right[0] && right[0].id === named?.id) break; // A username belongs to one retailer only.
+        }
+        // Do the same work when nobody fits, so timing doesn't reveal who exists.
         dummyHash ??= await hashPassword('unused');
-        const ok = await passwordMatches(password, found?.password_hash ?? dummyHash);
-        return ok && found ? found : null;
+        if (!possible.length) await passwordMatches(password, dummyHash);
+        return right.length ? right : null;
       });
-      if (!retailer) throw new HttpError(401, 'That username and password don’t match. Check both and try again.');
-      await startSession(req, res, 'retailer', retailer.id);
-      return retailer;
+      if (!shops) throw new HttpError(401, 'Those details don’t match. Check them and try again.');
+      const retailer = chooseFrom(shops, chosenId);
+      if (retailer) await startSession(req, res, 'retailer', retailer.id);
+      return { retailer, shops };
+    },
+
+    /** Signs in with a one-time code. Returns the same as signInRetailer. */
+    async signInWithCode(req, res, { id, code, chosenId }) {
+      const contact = await guarded(req, '', () => codes.check(id, code));
+      if (!contact) throw new HttpError(401, 'That code isn’t right. Check it and try again.');
+      const shops = await codes.retailersWith(contact);
+      if (!shops.length) throw new HttpError(403, 'This account can’t sign in. Contact your supplier.');
+      const retailer = chooseFrom(shops, chosenId);
+      if (retailer) {
+        if (!(await codes.use(id))) throw new HttpError(401, 'That code has already been used. Ask for a new one.');
+        await startSession(req, res, 'retailer', retailer.id);
+      }
+      return { retailer, shops };
     },
 
     async signInAdmin(req, res, password) {
@@ -177,7 +211,8 @@ export function createAuth({ db, settings, log = console }) {
     async requireRetailer(req, res, next) {
       const token = readCookie(req, 'retailer_session');
       req.retailer = token && (await db.get(
-        `SELECT retailers.id, retailers.name, retailers.username, retailers.email, retailers.phone, retailers.address
+        `SELECT retailers.id, retailers.name, retailers.username, retailers.email, retailers.phone, retailers.address,
+                retailers.customer_code
          FROM sessions JOIN retailers ON retailers.id = sessions.retailer_id
          WHERE token_hash = ? AND role = 'retailer' AND expires_at > ? AND retailers.active = 1`,
         [tokenHash(token), new Date().toISOString()],

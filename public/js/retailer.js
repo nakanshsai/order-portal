@@ -1,4 +1,5 @@
-import { api, busy, field, formatDate, formatTime, h, logo, plural, setStatuses, signInPage, slipLines, statusBadge, toast } from './common.js';
+import { api, busy, field, formatDate, formatTime, h, logo, mrp, plural, productCode, setStatuses, signInPage, slipLines, slipTotals, statusBadge, toast, totalQuantity } from './common.js';
+import { createSearch } from './search.js';
 
 const root = document.getElementById('app');
 const phone = window.matchMedia('(max-width: 859px)');
@@ -6,6 +7,7 @@ const phone = window.matchMedia('(max-width: 859px)');
 let businessName = '';
 let signInMessage = '';
 let maxQuantity = 0;
+let signIn = { email: false, sms: false, password: true };
 let retailer = null;
 let products = [];
 let draft = { quantities: new Map(), note: '', requestId: '' };
@@ -53,6 +55,10 @@ function header(current) {
         h('button', { class: 'text-button', type: 'button', onclick: signOut }, 'Sign out'))));
 }
 
+/** A page's title, with the shop's name as it is in the customer master. */
+const pageTitle = (title) => h('div', { class: 'page-title' }, h('h1', {}, title),
+  h('p', { class: 'entity' }, h('b', {}, retailer.name), retailer.customer_code && h('span', { class: 'code' }, retailer.customer_code)));
+
 async function signOut(event) {
   await busy(event.currentTarget, async () => {
     await api('/logout', { method: 'POST' });
@@ -60,24 +66,85 @@ async function signOut(event) {
   });
 }
 
+// ---- Signing in: with a one-time code once those can be sent, or with a password ----
+
 function showSignIn(message) {
   retailer = null;
   document.body.classList.remove('slip-open');
-  root.replaceChildren(signInPage({
-    businessName,
-    title: 'Place your orders',
+  if (signIn.email || signIn.sms) askForCode({ message }); else askForPassword({ message });
+}
+
+function showForm(page) {
+  root.replaceChildren(signInPage({ businessName, title: 'Place your orders', ...page }));
+  root.querySelector('input').focus();
+}
+const otherWay = (label, onclick) => h('button', { class: 'text-button', type: 'button', onclick }, label);
+
+/** Signs in by calling `send`. An owner with several shops picks one, and it's called again with that shop. */
+async function enter(send) {
+  const result = await send();
+  if (result.shops) return showShops(result.shops, (shop) => enter(() => send(shop)));
+  ({ retailer } = result);
+  loadDraft();
+  await route();
+}
+
+function askForPassword({ message, login = '' } = {}) {
+  showForm({
     intro: message ?? signInMessage,
     fields: [
-      field('Username', h('input', { id: 'username', name: 'username', required: true, autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false' })),
+      field('Username, email or phone number', h('input', { id: 'username', name: 'username', value: login, required: true, maxlength: 200, autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false' })),
       field('Password', h('input', { id: 'password', name: 'password', type: 'password', required: true, autocomplete: 'current-password' })),
     ],
-    action: async ({ username, password }) => {
-      ({ retailer } = await api('/login', { method: 'POST', body: { username, password } }));
-      loadDraft();
-      await route();
-    },
-  }));
-  document.getElementById('username').focus();
+    action: ({ username, password }) => enter((shop) => api('/login', { method: 'POST', body: { username, password, shop } })),
+    after: (signIn.email || signIn.sms) && otherWay('Send me a code instead', () => askForCode()),
+  });
+}
+
+function askForCode({ message, contact = '' } = {}) {
+  const [label, type, autocomplete] = signIn.email && signIn.sms ? ['Email or phone number', 'text', 'username']
+    : signIn.email ? ['Email', 'email', 'email'] : ['Phone number', 'tel', 'tel'];
+  showForm({
+    intro: message ?? signInMessage,
+    fields: [field(label, h('input', { id: 'contact', name: 'contact', type, value: contact, required: true, maxlength: 200, autocomplete, autocapitalize: 'none', spellcheck: 'false' }),
+      'We’ll send you a 6-digit code to sign in with.')],
+    button: 'Send code',
+    action: async (values) => enterCode(values.contact, await api('/login/code', { method: 'POST', body: values })),
+    after: signIn.password && otherWay('Use a password instead', () => askForPassword()),
+  });
+}
+
+function enterCode(contact, { id, wait, minutes }, again = false) {
+  const resend = otherWay('', () => busy(resend, async () =>
+    enterCode(contact, await api('/login/code', { method: 'POST', body: { contact } }), true)));
+  const ready = Date.now() + wait * 1000;
+  function countDown() {
+    const left = Math.ceil((ready - Date.now()) / 1000);
+    resend.disabled = left > 0;
+    resend.textContent = left > 0 ? `Send another code (${left})` : 'Send another code';
+    if (left > 0) setTimeout(() => { if (resend.isConnected) countDown(); }, 1000);
+  }
+  showForm({
+    title: 'Enter your code',
+    intro: `${again ? 'Another code' : 'A code'} is on its way to ${contact}, if it’s registered with ${businessName}. ${again ? 'Use the newest one. It' : 'It'} works for ${minutes} minutes.`,
+    fields: [field('6-digit code', h('input', { id: 'code', name: 'code', class: 'one-time', required: true, inputmode: 'numeric', autocomplete: 'one-time-code', pattern: '\\s*([0-9]\\s*){6}', title: 'The 6 digits from the message', maxlength: 12 }))],
+    action: ({ code }) => enter((shop) => api('/login/code/check', { method: 'POST', body: { id, code, shop } })),
+    after: [resend, otherWay(signIn.email && signIn.sms ? 'Use a different email or phone' : signIn.email ? 'Use a different email' : 'Use a different number', () => askForCode({ contact }))],
+  });
+  countDown();
+}
+
+function showShops(shops, choose) {
+  const error = h('p', { class: 'error', role: 'alert' });
+  root.replaceChildren(h('main', { class: 'sign-in-page' }, h('div', { class: 'sign-in' },
+    logo(businessName, 'logo-full'),
+    h('h1', { tabindex: -1 }, 'Which shop is this order for?'),
+    h('ul', { class: 'shops' }, shops.map((shop) => {
+      const button = h('button', { class: 'shop', type: 'button', onclick: () => busy(button, () => choose(shop.id), error) },
+        h('b', {}, shop.name), h('span', { class: 'sub' }, [shop.customer_code, shop.address].filter(Boolean).join(', ')));
+      return h('li', {}, button);
+    })), error)));
+  root.querySelector('h1').focus();
 }
 
 function pageError(error) {
@@ -142,40 +209,34 @@ async function showOrder() {
     const row = h('li', { class: `product${qty ? ' chosen' : ''}` },
       h('div', { class: 'product-text' },
         h('span', { class: 'product-name' }, product.name),
-        h('span', { class: 'product-meta' }, h('span', { class: 'code' }, product.sku), product.unit && h('span', {}, product.unit))),
+        h('span', { class: 'product-meta' }, h('span', { class: 'code' }, productCode(product)),
+          [!product.name.toLowerCase().includes(product.brand.toLowerCase()) && product.brand, product.pack_size, mrp(product), product.unit]
+            .map((fact) => fact && h('span', {}, fact)))),
       h('div', { class: 'stepper' },
         h('button', { type: 'button', 'aria-label': `One less ${product.name}`, onclick: change(-1) }, '−'),
         input,
         h('button', { type: 'button', 'aria-label': `One more ${product.name}`, onclick: change(1) }, '+')));
-    row.dataset.search = `${product.name} ${product.sku} ${product.category}`.toLowerCase();
+    rows.set(product.id, row);
     return row;
   }
 
+  const rows = new Map();
   const groups = [...Map.groupBy(products, (p) => p.category || 'Other products')].map(([name, list]) =>
     h('section', { class: 'group' }, h('h2', {}, name), h('ul', { class: 'products' }, list.map(productRow))));
-  const nothing = h('p', { class: 'empty', hidden: true });
-
-  function search(event) {
-    const words = event.target.value.toLowerCase().split(/\s+/).filter(Boolean);
-    let shown = 0;
-    for (const group of groups) {
-      let any = false;
-      for (const row of group.querySelectorAll('.product')) {
-        row.hidden = !words.every((word) => row.dataset.search.includes(word));
-        any ||= !row.hidden;
-      }
-      group.hidden = !any;
-      if (any) shown += 1;
-    }
-    nothing.hidden = shown > 0;
-    nothing.textContent = `No product matches “${event.target.value.trim()}”. Try part of the name or the SKU code.`;
-  }
+  const finder = productFinder(products, {
+    show(found) {
+      const ids = new Set(found.map((p) => p.id));
+      for (const [id, row] of rows) row.hidden = !ids.has(id);
+      for (const group of groups) group.hidden = !group.querySelector('.product:not([hidden])');
+    },
+    pick: (product) => { inputs.get(product.id).focus(); rows.get(product.id).scrollIntoView({ block: 'center' }); },
+  });
 
   const note = h('textarea', { id: 'note', rows: 2, maxlength: 500, value: draft.note,
     oninput: () => { draft.note = note.value; saveDraft(); } });
   const error = h('p', { class: 'error', role: 'alert' });
   const lines = h('div');
-  const total = h('p', { class: 'slip-total' });
+  const total = h('div');
   const place = h('button', { class: 'button primary', type: 'button', onclick: () => busy(place, placeOrder, error).then(() => { if (place.isConnected) drawSlip(); }) }, 'Place order');
   const back = () => h('button', { class: 'text-button slip-close', type: 'button', onclick: () => toggleSlip(false) }, 'Back to products');
 
@@ -185,13 +246,11 @@ async function showOrder() {
       slip.replaceChildren(form);
     }
     const chosen = products.filter((p) => draft.quantities.has(p.id)).map((p) => ({ ...p, qty: draft.quantities.get(p.id) }));
-    const units = chosen.reduce((sum, item) => sum + item.qty, 0);
-    const summary = `${plural(chosen.length, 'product')}, total quantity ${units.toLocaleString('en-IN')}`;
     lines.replaceChildren(chosen.length ? slipLines(chosen)
       : h('p', { class: 'slip-empty' }, 'Enter a quantity next to any product and it appears here.'));
-    total.textContent = chosen.length ? summary : '';
+    total.replaceChildren(chosen.length ? slipTotals(chosen) : '');
     place.disabled = !chosen.length;
-    barText.textContent = chosen.length ? summary : 'No products added yet';
+    barText.textContent = chosen.length ? `${plural(chosen.length, 'SKU')}, total quantity ${totalQuantity(chosen).toLocaleString('en-IN')}` : 'No products added yet';
     openButton.disabled = !chosen.length;
   }
 
@@ -218,7 +277,8 @@ async function showOrder() {
       if (problem.status === 401) return showSignIn('You’ve been signed out. Sign in and place the order again. Your slip is saved.');
       for (const id of problem.body?.unavailable ?? []) {
         setQuantity(id, 0);
-        inputs.get(id).closest('.product').remove();
+        rows.get(id).remove();
+        rows.delete(id);
         products = products.filter((p) => p.id !== id);
       }
       throw problem;
@@ -236,7 +296,7 @@ async function showOrder() {
       h('div', { class: 'slip-head' },
         h('h2', { tabindex: -1 }, 'Order placed'), h('p', { class: 'serial' }, String(order.number))),
       h('p', { class: 'slip-meta' }, `${retailer.name}, ${formatDate(order.created_at)}, ${formatTime(order.created_at)}`),
-      slipLines(order.items),
+      slipLines(order.items), slipTotals(order.items),
       order.note && h('p', { class: 'slip-note' }, order.note),
       copyTo && h('p', {}, `We’ll email a copy to ${copyTo}.`),
       h('button', { class: 'button primary', type: 'button', onclick: () => { toggleSlip(false); showOrder().catch(pageError); } }, 'Start a new order')));
@@ -255,13 +315,111 @@ async function showOrder() {
   root.replaceChildren(header('order'),
     h('main', { class: 'order-page' },
       h('div', { class: 'catalogue' },
-        h('div', { class: 'catalogue-head' },
-          h('h1', {}, 'New order'),
-          products.length > 0 && h('input', { type: 'search', class: 'search', placeholder: 'Search products', 'aria-label': 'Search products', oninput: search })),
-        products.length ? [groups, nothing] : h('p', { class: 'empty' }, 'No products are listed yet. Contact your supplier to have them added.')),
+        pageTitle('New order'),
+        products.length ? [finder, groups] : h('p', { class: 'empty' }, 'No products are listed yet. Contact your supplier to have them added.')),
       slip),
     products.length ? bar : '');
   drawSlip();
+}
+
+/**
+ * The search box with suggestions, and the brand and category lists. Calls `show` with the products
+ * that fit, and `pick` when someone chooses a product from the suggestions.
+ */
+function productFinder(list, { show, pick }) {
+  const search = createSearch(list);
+  /** A list to narrow the products by, or nothing when there's only one to choose from. */
+  function chooser(key, label, all) {
+    const choices = [...Map.groupBy(list.filter((p) => p[key]), (p) => p[key])]
+      .map(([name, items]) => ({ name, count: items.length })).sort((a, b) => a.name.localeCompare(b.name));
+    const select = h('select', { id: `only-${key}`, onchange: () => apply() },
+      h('option', { value: '' }, all), choices.map((c) => h('option', { value: c.name }, `${c.name} (${c.count})`)));
+    const find = createSearch(choices.map((c) => ({ ...c, select, about: `${label}, ${plural(c.count, 'product')}` })), [['name', 1]]);
+    return { key, select, find, element: choices.length > 1 && field(label, select) };
+  }
+  const choosers = [chooser('brand', 'Brand', 'All brands'), chooser('category', 'Category', 'All categories')];
+
+  const box = h('input', {
+    type: 'search', class: 'search', role: 'combobox', placeholder: 'Name, brand, category or code', 'aria-label': 'Search products',
+    'aria-autocomplete': 'list', 'aria-controls': 'suggestions', 'aria-expanded': 'false', autocomplete: 'off', spellcheck: 'false',
+    onfocus: () => box.select(),
+    oninput: () => { apply(); suggest(); },
+    onblur: () => close(),
+    onkeydown: (event) => {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        if (options.hidden) suggest();
+        move(event.key === 'ArrowDown' ? 1 : -1);
+      } else if (event.key === 'Enter') {
+        event.preventDefault();
+        if (active) active.click(); else close();
+      } else if (event.key === 'Escape' && !options.hidden) {
+        event.preventDefault(); // The first press closes the suggestions. The next one clears the box.
+        close();
+      }
+    },
+  });
+  const options = h('ul', { class: 'suggestions', id: 'suggestions', role: 'listbox', 'aria-label': 'Suggestions', hidden: true });
+  let active = null;
+
+  const found = h('p', { class: 'found', role: 'status' });
+  const clear = h('button', { class: 'text-button', type: 'button', onclick: () => {
+    box.value = '';
+    for (const { select } of choosers) select.value = '';
+    apply();
+    box.focus();
+  } }, 'Show all products');
+
+  const fits = (typed) => search(typed).filter((p) => choosers.every(({ key, select }) => !select.value || p[key] === select.value));
+
+  function apply() {
+    const products = fits(box.value);
+    const narrowed = Boolean(box.value.trim() || choosers.some(({ select }) => select.value));
+    show(products);
+    clear.hidden = !narrowed;
+    found.textContent = !narrowed ? plural(list.length, 'product')
+      : products.length ? `${products.length.toLocaleString('en-IN')} of ${plural(list.length, 'product')}`
+        : 'No products fit. Check the spelling, or try fewer words.';
+  }
+
+  function close() {
+    options.hidden = true;
+    active = null;
+    box.setAttribute('aria-expanded', 'false');
+    box.removeAttribute('aria-activedescendant');
+  }
+
+  function move(step) {
+    const all = [...options.children];
+    if (!all.length) return;
+    active?.removeAttribute('aria-selected');
+    active = all[(all.indexOf(active) + step + (active || step > 0 ? 0 : 1) + all.length) % all.length];
+    active.setAttribute('aria-selected', 'true');
+    active.scrollIntoView({ block: 'nearest' });
+    box.setAttribute('aria-activedescendant', active.id);
+  }
+
+  function suggest() {
+    close();
+    if (!box.value.trim()) return;
+    const option = (name, about, choose) => h('li', { role: 'option',
+      onmousedown: (event) => event.preventDefault(), // Keeps the box focused, so the list is still there for the click.
+      onclick: () => { close(); choose(); } }, h('span', {}, name), h('span', { class: 'sub' }, about));
+    const narrower = choosers.flatMap(({ select, find }) => (select.value || !select.closest('.field') ? [] : find(box.value).slice(0, 2)));
+    options.replaceChildren(
+      ...narrower.map(({ name, about, select }) => option(name, about, () => { select.value = name; box.value = ''; apply(); })),
+      ...fits(box.value).slice(0, 6).map((p) => option(p.name, [productCode(p), p.pack_size, mrp(p)].filter(Boolean).join(', '), () => pick(p))));
+    [...options.children].forEach((item, index) => { item.id = `suggestion-${index}`; });
+    options.hidden = !options.children.length;
+    box.setAttribute('aria-expanded', String(!options.hidden));
+  }
+
+  apply();
+  return [
+    h('div', { class: 'finder' }, box, options),
+    h('div', { class: 'narrow' }, choosers.map(({ element }) => element)),
+    h('div', { class: 'found-row' }, found, clear),
+  ];
 }
 
 async function showPast() {
@@ -280,7 +438,7 @@ async function showPast() {
   }
 
   root.replaceChildren(header('past'), h('main', { class: 'page' },
-    h('h1', {}, 'Past orders'),
+    pageTitle('Past orders'),
     orders.length
       ? h('div', { class: 'past-list' }, orders.map((order, index) =>
         h('details', { class: 'past', open: index === 0 },
@@ -288,7 +446,7 @@ async function showPast() {
             h('span', { class: 'serial' }, String(order.number)),
             h('span', { class: 'past-when' }, `${formatDate(order.created_at)}, ${formatTime(order.created_at)}`),
             statusBadge(order.status)),
-          slipLines(order.items),
+          slipLines(order.items), slipTotals(order.items),
           order.note && h('p', { class: 'slip-note' }, order.note),
           h('button', { class: 'button', type: 'button', onclick: () => orderAgain(order) }, 'Order again'))))
       : h('p', { class: 'empty' }, 'Orders you place are listed here. ', h('a', { href: '#order' }, 'Place your first order'))));
@@ -299,7 +457,7 @@ async function showPast() {
 window.addEventListener('hashchange', () => { if (retailer) route(); });
 try {
   const config = await api('/config');
-  ({ signInMessage, maxQuantity } = config);
+  ({ signInMessage, maxQuantity, signIn } = config);
   businessName = config.businessName || 'Orders';
   setStatuses(config.statuses);
   document.title = businessName;

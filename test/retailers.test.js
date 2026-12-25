@@ -23,10 +23,10 @@ test('retailers import from a pasted sheet, and missing passwords are created', 
 
 test('importing an existing username updates it, and keeps what the sheet leaves out', async (t) => {
   const { admin, retailer, browser } = await startWithRetailer(t);
-  const kept = await admin('POST', '/api/admin/retailers/import', { table: 'name,username,phone\nSharma & Sons,SHARMA,111' });
+  const kept = await admin('POST', '/api/admin/retailers/import', { table: 'name,username,phone\nSharma & Sons,SHARMA,98111 11111' });
   assert.deepEqual(kept.body.credentials, []);
   const [sharma] = (await admin('GET', '/api/admin/retailers')).body.retailers;
-  assert.deepEqual([sharma.name, sharma.phone, sharma.email], ['Sharma & Sons', '111', 'asha@sharma.test']);
+  assert.deepEqual([sharma.name, sharma.phone, sharma.email], ['Sharma & Sons', '98111 11111', 'asha@sharma.test']);
   assert.equal((await retailer('GET', '/api/me')).status, 200, 'still signed in');
 
   await admin('POST', '/api/admin/retailers/import', { table: 'name,username,password\nSharma & Sons,sharma,brand-new' });
@@ -37,7 +37,10 @@ test('importing an existing username updates it, and keeps what the sheet leaves
 test('a bad row stops the whole import and is named', async (t) => {
   const { admin } = await startWithRetailer(t);
   const cases = [
-    ['Name\tPhone\nA\t1', /headings, including name and username/],
+    ['Phone\tCity\n98200 11111\tChennai', /headings, including name or customer code or username/],
+    ['Name\tPhone\nA\t12345', /^Row 2: “12345” isn’t a complete phone number/],
+    ['Name\tPhone\nA\t9.82E+09', /^Row 2: Excel has shortened a long number/],
+    ['Name\tCustomer code\nA\t100\nB\t100', /^Row 3: 100 appears twice/],
     [`${HEAD}Good\tgood1\t\t\t\t\nBad\tbad one\t\t\t\t`, /^Row 3: Username can use/],
     [`${HEAD}Good\tgood1\t123\t\t\t`, /^Row 2: Password must be at least 6/],
     [`${HEAD}Good\tgood1\t\tnot-an-email\t\t`, /^Row 2: “not-an-email” isn’t a complete email/],

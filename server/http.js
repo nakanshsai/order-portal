@@ -34,6 +34,14 @@ export function whole(value, label, { min, max }) {
   return number;
 }
 
+/** Reads a price such as 45, 45.50, ₹1,200 or Rs. 45/-. Empty and 0 both mean there isn't one. */
+export function price(value, label) {
+  const clean = String(value ?? '').replace(/^\s*(₹|rs\.?|inr)\s*/i, '').replace(/\/-\s*$/, '').replaceAll(',', '').trim();
+  if (!clean) return null;
+  if (!/^\d{1,7}(\.\d{1,2}0*)?$/.test(clean)) throw new HttpError(400, `${label} must be a price, such as 45 or 45.50.`);
+  return Number(clean) || null;
+}
+
 export function emailAddress(value) {
   if (!/^[^\s@,;:<>()"]+@[^\s@,;:<>()"]+\.[^\s@,;:<>()"]+$/.test(value)) {
     throw new HttpError(400, `“${value}” isn’t a complete email address.`);

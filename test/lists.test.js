@@ -9,12 +9,12 @@ test('a downloaded product list can be edited and imported, including new SKU co
   await order({ CAKE: 2 });
   await admin('POST', '/api/admin/products', { sku: 'ODD', name: '=1+1', category: '', unit: '' });
   const file = (await admin('GET', '/api/admin/products.csv')).body;
-  assert.match(file, /SKU,New SKU,Name,Category,Unit,Active/);
+  assert.match(file, /SKU,New SKU,SAP SKU ID,Name,Brand,Category,Pack size,MRP,Unit,Active/);
   assert.match(file, /'=1\+1/, 'safe to open in Excel');
 
   // Two products swap codes, one is renamed and switched off, and one row is new.
-  const edited = `${file.replace('CAKE,,Cake', 'CAKE,MILK,Cake').replace('MILK,,Milk', 'MILK,CAKE,Milk')
-    .replace('BISC,,Biscuit,Bakery,pack,Yes', 'BISC,890123,Rich biscuit,Bakery,pack,No')}RUSK,,Rusk,Bakery,pack,\r\n`;
+  const edited = `${file.replace('CAKE,,,Cake', 'CAKE,MILK,,Cake').replace('MILK,,,Milk', 'MILK,CAKE,,Milk')
+    .replace('BISC,,,Biscuit,,Bakery,,,pack,Yes', 'BISC,890123,,Rich biscuit,,Bakery,,,pack,No')}RUSK,,,Rusk,,Bakery,,,pack,\r\n`;
   assert.equal((await importList(admin, edited)).body.count, 5);
   const check = async () => {
     const { products } = (await admin('GET', '/api/admin/products')).body;
@@ -62,9 +62,9 @@ test('retailers can be downloaded, blocked by import and deleted', async (t) => 
   const { admin, order, retailer } = await startWithRetailer(t);
   await order({ CAKE: 2 });
   const file = (await admin('GET', '/api/admin/retailers.csv')).body;
-  assert.match(file, /Name,Username,Email,Phone,Address,Active\r\nSharma Stores,sharma,asha@sharma\.test,98200 00000,,Yes/);
+  assert.match(file, /Name,Customer code,Username,Email,Phone,Address,Active\r\nSharma Stores,,sharma,asha@sharma\.test,98200 00000,,Yes/);
   const same = await admin('POST', '/api/admin/retailers/import', { table: file });
-  assert.deepEqual(same.body, { count: 1, credentials: [] });
+  assert.deepEqual(same.body, { count: 1, added: 0, credentials: [] });
   assert.equal((await retailer('GET', '/api/me')).status, 200);
   await admin('POST', '/api/admin/retailers/import', { table: file.replace(',Yes', ',No') });
   assert.equal((await retailer('GET', '/api/me')).status, 401);
