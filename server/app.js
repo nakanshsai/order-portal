@@ -285,13 +285,13 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
   /**
    * Reads a list pasted from a spreadsheet, finding each column by its heading. At least one of the
    * `required` columns must be there, and no two rows can share a value in the `unique` ones.
+   * Missing columns and empty cells both reach `read` as empty text, which means "leave it as it is".
    */
   function readTable({ table, headings, required, unique, read }) {
     if (typeof table !== 'string' || !table.trim()) throw new HttpError('IMP-01', 'Paste your list first.');
     const [header, ...rows] = parseTable(table);
     const column = Object.fromEntries(Object.entries(headings).map(([name, aliases]) =>
       [name, header.findIndex((cell) => aliases.includes(lower(cell).replace(/[^a-z0-9]+/g, ' ').trim()))]));
-    // Columns missing from the pasted list keep their current values.
     const has = (name) => column[name] >= 0;
     if (!required.some(has)) {
       throw new HttpError('IMP-02', `The first row must be headings, including ${required.map((name) => headings[name][0]).join(' or ')}.`);
@@ -309,7 +309,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
     rows.forEach((row, index) => {
       if (row.every((cell) => !cell)) return;
       try {
-        const item = read(Object.fromEntries(Object.keys(headings).map((name) => [name, cellText(row[column[name]])])), has);
+        const item = read(Object.fromEntries(Object.keys(headings).map((name) => [name, cellText(row[column[name]])])));
         for (const name of unique.filter((field) => item[field])) {
           const value = `${name} ${lower(item[name])}`;
           if (seen.has(value)) throw new HttpError('IMP-04', `${item[name]} appears twice in this list.`);
@@ -642,11 +642,11 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
       },
       required: ['name', 'sap_sku', 'sku'],
       unique: ['sku', 'sap_sku'],
-      read(cells, has) {
+      read(cells) {
         // Also look for the new code, so importing the same list twice is harmless.
         const current = find([cells.sku, cells.newSku], cells.sap_sku, cells.name);
-        const given = Object.fromEntries(['sap_sku', 'name', 'brand', 'category', 'mrp', 'unit'].filter(has).map((name) => [name, cells[name]]));
-        if (has('pack_size')) given.pack_size = packSize(cells.pack_size, cells.pack_unit);
+        const given = Object.fromEntries(['sap_sku', 'name', 'brand', 'category', 'mrp', 'unit'].filter((name) => cells[name]).map((name) => [name, cells[name]]));
+        if (cells.pack_size) given.pack_size = packSize(cells.pack_size, cells.pack_unit);
         const sku = cells.newSku || cells.sku || current?.sku || cells.sap_sku;
         if (!sku) throw new HttpError('IMP-08', `${cells.name || 'This product'} is new, so it needs a SAP SKU ID or an SKU code.`);
         return { ...readProduct({ ...current, ...given, sku }), active: readYesNo(cells.active), current };
@@ -803,9 +803,9 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
       },
       required: ['name', 'customer_code', 'username'],
       unique: ['username', 'customer_code'],
-      read(cells, has) {
+      read(cells) {
         const current = find([cells.username], cells.customer_code, cells.name);
-        const given = Object.fromEntries(['name', 'customer_code', 'email', 'phone', 'address'].filter(has).map((name) => [name, cells[name]]));
+        const given = Object.fromEntries(['name', 'customer_code', 'email', 'phone', 'address'].filter((name) => cells[name]).map((name) => [name, cells[name]]));
         const username = cells.username || current?.username || makeUsername(cells, taken);
         return {
           ...readRetailer({ ...current, ...given, username: current?.username ?? username }),

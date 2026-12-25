@@ -34,7 +34,7 @@ Everything in this table is in the admin area, and changes apply straight away.
 
 ## Product and retailer masters
 
-Both can be filled from a list exported from SAP. Copy the rows with their headings, or save the sheet as CSV, and use **Import**. The columns can be in any order, and columns you leave out stay as they are. If any row has a problem, nothing is saved and the row is named.
+Both can be filled from a list exported from SAP. Copy the rows with their headings, or save the sheet as CSV, and use **Import**. The columns can be in any order, and columns you leave out and empty cells stay as they are. To clear something, edit it in the portal. If any row has a problem, nothing is saved and the row is named.
 
 | Master | Headings it understands | How a row finds what's already here |
 | --- | --- | --- |
@@ -55,6 +55,8 @@ Format long codes and phone numbers as Text in Excel before copying, or Excel sh
 - Each code works once, for 10 minutes by default, and allows five tries.
 
 **Passwords** are stored scrambled, so nobody can look one up, but you can set a new one at any time.
+
+**Wrong passwords:** ten in 15 minutes block that visitor from that account, not everyone else. Fifty from all visitors together block the account for new browsers, but one that has signed in with that username, email or phone before still works.
 
 **Forgotten admin password:** run `npm run reset-admin`, then open `/admin` to choose a new one. Nothing else changes.
 
@@ -109,4 +111,4 @@ The only things kept outside the portal are the database's address and token (`D
 
 ## Tests
 
-`npm test` runs the portal against temporary databases and a local mail server. It never sends real email.
+`npm test` runs the portal against temporary databases and a local mail server. It never sends real email. GitHub also runs the tests on every push, and Render puts a new version online only if they pass.

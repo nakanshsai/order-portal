@@ -9,6 +9,7 @@ services:
     buildCommand: npm ci --omit=dev
     startCommand: npm start
     healthCheckPath: /healthz
+    autoDeployTrigger: checksPass # Goes live only after the tests in .github/workflows/test.yml pass.
     envVars:
       - key: DATABASE_URL
         sync: false

@@ -50,8 +50,10 @@ export async function busy(button, action, errorBox) {
     await action();
   } catch (thrown) {
     const error = thrown instanceof ApiError ? thrown : await crashed(thrown);
-    if (errorBox) errorBox.replaceChildren(problemText(error));
-    else toast(error);
+    if (errorBox) {
+      errorBox.replaceChildren(problemText(error));
+      errorBox.scrollIntoView({ block: 'nearest' }); // On a phone the button stays in view while the error may not be.
+    } else toast(error);
   } finally {
     button.disabled = false;
     button.removeAttribute('aria-busy');

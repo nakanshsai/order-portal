@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import test from 'node:test';
 import { createSms, phoneDigits } from '../server/codes.js';
-import { startApp, startWithRetailer, until } from './helpers.js';
+import { ADMIN_PASSWORD, startApp, startWithRetailer, until } from './helpers.js';
 
 const codeIn = (message) => /^(\d{6}) is your BrandBridge sign-in code$/.exec(message.subject)?.[1];
 const later = (code) => String((Number(code) + 1) % 1_000_000).padStart(6, '0');
@@ -187,4 +187,33 @@ test('one shop’s wrong attempts don’t lock out shops elsewhere', async (t) =
   for (let i = 0; i < 30; i += 1) await login(`guess${i}`, 'wrong-one', '203.0.113.9');
   assert.equal((await login('a1', '123456', '203.0.113.9')).status, 429);
   assert.equal((await login('a1', '123456', '198.51.100.7')).status, 200);
+});
+
+test('a stranger’s wrong passwords don’t lock the admin or a retailer out', async (t) => {
+  const { browser, admin } = await startApp(t);
+  await admin('POST', '/api/admin/retailers', { name: 'A', username: 'a1', password: '123456' });
+  const from = (address) => ({ 'X-Forwarded-For': address });
+  const signIns = [
+    (who, password, address) => who('POST', '/api/admin/login', { password: password ?? ADMIN_PASSWORD }, from(address)),
+    (who, password, address) => who('POST', '/api/login', { username: 'a1', password: password ?? '123456' }, from(address)),
+  ];
+  for (const signIn of signIns) {
+    const owner = browser();
+    assert.equal((await signIn(owner, undefined, '198.51.100.1')).status, 200);
+    const stranger = browser();
+    for (let i = 0; i < 10; i += 1) assert.equal((await signIn(stranger, 'wrong-one', '203.0.113.9')).status, 401);
+    assert.equal((await signIn(stranger, undefined, '203.0.113.9')).status, 429, 'the stranger is blocked');
+    assert.equal((await signIn(browser(), undefined, '198.51.100.2')).status, 200, 'a new browser elsewhere isn’t');
+
+    // Guessing from many addresses reaches the limit for everyone together, except browsers that signed in before.
+    for (let i = 0; i < 40; i += 1) await signIn(browser(), 'wrong-one', `192.0.2.${i}`);
+    assert.equal((await signIn(browser(), undefined, '198.51.100.3')).status, 429);
+    assert.equal((await signIn(owner, undefined, '203.0.113.9')).status, 200, 'even at the stranger’s address');
+
+    // That browser has a limit too, and a made-up mark counts for nothing.
+    const forged = { ...from('198.51.100.4'), Cookie: 'admin_device=a.b; retailer_device=a.b' };
+    assert.equal((await signIn((method, path, body, headers) => browser()(method, path, body, { ...headers, ...forged }), undefined, '')).status, 429);
+    for (let i = 0; i < 10; i += 1) assert.equal((await signIn(owner, 'wrong-one', '198.51.100.1')).status, 401);
+    assert.equal((await signIn(owner, undefined, '198.51.100.1')).status, 429);
+  }
 });

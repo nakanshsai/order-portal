@@ -63,6 +63,8 @@ A portal that is already running gets new tables and columns by itself when a ne
 3. Fill in the form with the two values from step 3: `DATABASE_URL` and `DATABASE_AUTH_TOKEN`.
 4. Deploy it, then open the address Render gives you.
 
+Later versions go live only after GitHub has run the tests and they pass. Check that **Settings**, **Auto-Deploy** says **After CI checks pass**.
+
 Render asks for these only once. To change one later, open the service in Render and go to **Environment**.
 
 Done when: the sign-in page opens.

@@ -13,7 +13,7 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
-html { scroll-padding-top: 5rem; }
+html { scroll-padding-top: 5rem; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 body { margin: 0; background: var(--bb-bg); color: var(--bb-text); font: var(--bb-text-body); font-variant-numeric: tabular-nums; }
 h1, h2, p, ul { margin: 0; }
 ul { padding: 0; list-style: none; }
@@ -52,6 +52,7 @@ input:not([type='checkbox']), select, textarea {
   border: 1px solid var(--bb-line-strong); border-radius: var(--bb-radius-sm); background: var(--bb-surface);
   font: 400 var(--bb-input-font)/1.3 var(--bb-font-sans);
 }
+input:placeholder-shown { text-overflow: ellipsis; }
 ::placeholder { color: var(--bb-text-muted); opacity: 1; }
 textarea { resize: vertical; }
 .field { display: grid; gap: 6px; min-width: 0; }
@@ -362,6 +363,58 @@ dialog::backdrop { background: rgba(40, 40, 40, 0.45); background: var(--bb-over
   .table select { min-height: var(--bb-tap-min); font-size: var(--bb-input-font); }
   .table .wide { grid-column: 1 / -1; }
   .table .last { text-align: left; }
+
+  /* Everything that's tapped is at least 44px high */
+  .table .check, .switch, .serial-button, .day-picker input { min-height: var(--bb-tap-min); }
+  .serial-button, .who .text-button, .table .text-button { min-width: var(--bb-tap-min); }
+  .top a.text-button { justify-content: center; }
+  /* Edit sits beside the name instead of on a line of its own */
+  .table.editable td:first-child { grid-column: 1; }
+  .table.editable .last { grid-area: 1 / 2; text-align: right; }
+}
+
+/* Phones held upright, 5.5 to 6.5 inches and similar */
+@media (max-width: 480px) {
+  html { scroll-padding-bottom: 6rem; } /* A quantity being typed never hides behind the bar. */
+  h1 { font-size: 24px; }
+  .sign-in-page { padding: var(--bb-space-3); }
+  .sign-in { padding: var(--bb-space-6) var(--bb-space-5); }
+
+  .top nav { justify-content: space-between; gap: 0; }
+  .top nav a { flex: 1 0 auto; justify-content: center; padding-inline: 6px; }
+
+  /* The name gets the full width, with the details and the quantity under it */
+  .product { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px var(--bb-space-3); }
+  .product-text { display: contents; }
+  .product-name { grid-column: 1 / -1; }
+  .product-meta { margin: 0; overflow-wrap: anywhere; }
+
+  /* Place order stays in view however long the slip is */
+  .slip-panel { padding: 0; }
+  .slip-panel .slip { min-height: 100%; align-content: start; padding: var(--bb-space-4); border: 0; border-radius: 0; box-shadow: none; }
+  .slip-panel .slip > .button.primary { position: sticky; bottom: var(--bb-space-3); box-shadow: 0 0 0 var(--bb-space-3) var(--bb-surface); }
+
+  .error { scroll-margin-block: 6rem; }
+  .page-head .actions .button { flex: 1 1 40%; padding-inline: var(--bb-space-2); }
+  .page-head .actions .button:only-child { padding-inline: var(--bb-space-4); }
+  .page-head .actions .primary { order: -1; flex-basis: 100%; }
+  .filters .field:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .bulk { padding-inline: var(--bb-space-1); }
+  .bulk .actions { width: 100%; }
+  .bulk .button { flex: 1 1 auto; padding-inline: var(--bb-space-2); }
+
+  /* Dialogs use the whole width, and their buttons stay in view */
+  dialog, .wide-dialog { width: calc(100% - 1rem); max-width: none; max-height: calc(100dvh - 1rem); scroll-padding-bottom: 6rem; }
+  .sheet { padding: var(--bb-space-4); }
+  dialog .slip { padding: var(--bb-space-4); }
+  dialog .sheet > .actions, dialog .slip > .actions {
+    position: sticky; bottom: 0; margin: 0 calc(-1 * var(--bb-space-4)) calc(-1 * var(--bb-space-4)); padding: var(--bb-space-3) var(--bb-space-4);
+    border-top: 1px solid var(--bb-line); background: var(--bb-surface);
+  }
+  .message { height: 50vh; }
+  .settings-part form > .actions .button { width: 100%; }
+  .steps li { grid-template-columns: minmax(0, 1fr) auto; }
+  .steps .hint { max-width: 8rem; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }

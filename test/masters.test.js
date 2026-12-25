@@ -143,3 +143,19 @@ test('a database from the first version keeps everything when it’s upgraded', 
   assert.equal((await openSettings(db)).values.signInMessage, 'Sign in to place an order.');
   db.close();
 });
+
+test('empty cells in an import keep what’s already saved', async (t) => {
+  const { admin } = await startWithRetailer(t);
+  await importProducts(admin, 'SKU,SAP SKU ID,Name,Brand,MC,Pack size,MRP,Unit\nCAKE,100001,Cake,Nilgiris,Cakes,150 g,45,pcs');
+  const cake = async () => (await productList(admin)).find((p) => p.sku === 'CAKE');
+  const before = await cake();
+  assert.equal((await importProducts(admin, 'SKU,SAP SKU ID,Name,Brand,MC,Pack size,MRP,Unit\nCAKE,,,,,,,\nMILK,100003,,,,,60,')).status, 200);
+  assert.deepEqual(await cake(), before);
+  const milk = (await productList(admin)).find((p) => p.sku === 'MILK');
+  assert.deepEqual([milk.name, milk.category, milk.sap_sku, milk.mrp], ['Milk', 'Dairy', '100003', 60]);
+
+  const sharma = async () => (await admin('GET', '/api/admin/retailers')).body.retailers[0];
+  const shop = await sharma();
+  assert.equal((await importRetailers(admin, 'Username,Customer code,Name,Email,Phone,Address\nsharma,7001,,,,')).status, 200);
+  assert.deepEqual(await sharma(), { ...shop, customer_code: '7001' });
+});

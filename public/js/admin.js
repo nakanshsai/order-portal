@@ -63,6 +63,12 @@ function layout(current, ...content) {
 
 function openDialog(content, label) {
   const dialog = h('dialog', { 'aria-label': label, onclose: () => dialog.remove() }, content);
+  // Without fields to fill in, start at the title. Otherwise a long one opens scrolled down to its Close button.
+  if (!content.matches('form')) {
+    const title = content.querySelector('h2');
+    title.tabIndex = -1;
+    title.autofocus = true;
+  }
   document.body.append(dialog);
   dialog.showModal();
   return dialog;
@@ -149,8 +155,9 @@ function searchBox(label, items, rows, { search = createSearch(items), after } =
   } });
 }
 
-function table(headings, rows) {
-  return h('table', { class: 'table' },
+/** `editable` is for lists whose last column is an Edit button, which phones show beside the name. */
+function table(headings, rows, { editable = false } = {}) {
+  return h('table', { class: `table${editable ? ' editable' : ''}` },
     h('thead', {}, h('tr', {}, headings.map((heading) => h('th', { scope: 'col' }, heading)))), h('tbody', {}, rows));
 }
 
@@ -458,7 +465,7 @@ async function showProducts() {
 
   const importList = () => importDialog({
     title: 'Import products',
-    intro: 'Copy your rows from Excel or Google Sheets, with their headings, and paste them here. Use any of these headings: SAP SKU ID, Name, Brand, MC (or Category), Pack size, MRP, Unit. Products already here are matched by their code, or by the same name if they have no SAP SKU ID yet, and updated. Columns you leave out stay as they are.',
+    intro: 'Copy your rows from Excel or Google Sheets, with their headings, and paste them here. Use any of these headings: SAP SKU ID, Name, Brand, MC (or Category), Pack size, MRP, Unit. Products already here are matched by their code, or by the same name if they have no SAP SKU ID yet, and updated. Columns you leave out and empty cells stay as they are. To clear something, edit the product.',
     placeholder: 'SAP SKU ID, Name, Brand, MC, Pack size, MRP\n100234, Plum cake 200g, Nilgiris, Cakes, 200 g, 120',
     save: async (pasted) => {
       const { count, added } = await api('/admin/products/import', { method: 'POST', body: { table: pasted } });
@@ -544,7 +551,7 @@ async function showProducts() {
       h('button', { class: 'button', type: 'button', onclick: importList }, 'Import products'),
       h('button', { class: 'button primary', type: 'button', onclick: () => edit() }, 'Add product'))),
     products.length
-      ? [count, searchBox('Search by name, brand, category or code', products, rows, { after: drawTicked }), h('div', { class: 'bulk' }, h('label', { class: 'check' }, all, tickedCount), tickedActions), table(['Product', 'SAP SKU ID', 'Category', 'Pack and MRP', 'Ordering', ''], rows)]
+      ? [count, searchBox('Search by name, brand, category or code', products, rows, { after: drawTicked }), h('div', { class: 'bulk' }, h('label', { class: 'check' }, all, tickedCount), tickedActions), table(['Product', 'SAP SKU ID', 'Category', 'Pack and MRP', 'Ordering', ''], rows, { editable: true })]
       : h('p', { class: 'empty' }, 'No products yet. Add them one at a time, or import your whole list from Excel.'));
 }
 
@@ -638,7 +645,7 @@ async function showRetailers() {
 
   const importList = () => importDialog({
     title: 'Import retailers',
-    intro: 'Copy your rows from Excel or Google Sheets, with their headings, and paste them here. Use any of these headings: Customer code, Entity name, Email, Phone, Address, Username, Password. Retailers already here are matched by username or customer code, or by the same name if they have no customer code yet, and updated. Usernames you leave out are created. So are passwords, for anyone who can’t be sent a sign-in code. That takes a while for a long list, so keep this page open.',
+    intro: 'Copy your rows from Excel or Google Sheets, with their headings, and paste them here. Use any of these headings: Customer code, Entity name, Email, Phone, Address, Username, Password. Retailers already here are matched by username or customer code, or by the same name if they have no customer code yet, and updated. Columns you leave out and empty cells stay as they are. Usernames you leave out are created. So are passwords, for anyone who can’t be sent a sign-in code. That takes a while for a long list, so keep this page open.',
     placeholder: 'Customer code, Entity name, Email, Phone, Address\n100234, Sharma Stores, sharma@example.com, 98200 00000, Anna Nagar',
     save: async (pasted) => {
       // Scrambling 200 passwords can take minutes on a small server, and this reply is the only time they're shown.
@@ -668,7 +675,7 @@ async function showRetailers() {
       h('button', { class: 'button primary', type: 'button', onclick: () => edit() }, 'Add retailer'))),
     retailers.length
       ? [searchBox('Search retailers', retailers, rows, { search: createSearch(retailers, [['name', 3], ['customer_code', 2], ['username', 2], ['email', 1], ['phone', 1], ['address', 1]]) }),
-        table(['Retailer', 'Customer code', 'Contact', 'Signs in with', 'Access', ''], rows)]
+        table(['Retailer', 'Customer code', 'Contact', 'Signs in with', 'Access', ''], rows, { editable: true })]
       : h('p', { class: 'empty' }, 'No retailers yet. Add them one at a time, or import your list from Excel. Then each one can sign in and order.'));
 }
 

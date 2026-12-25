@@ -1,4 +1,4 @@
-import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import { randomPassword } from '../public/js/password.js';
 import { HttpError } from './http.js';
@@ -67,8 +67,12 @@ const chooseFrom = (retailers, chosenId) =>
 
 export function createAuth({ db, settings, codes, log = console }) {
   const byAddress = failureLimiter({ max: 30, windowMs: 15 * 60 * 1000 });
-  const byAccount = failureLimiter({ max: 10, windowMs: 15 * 60 * 1000 });
+  // One visitor's wrong attempts on an account block only that visitor. The higher limit on everyone
+  // together is for guessing spread over many addresses.
+  const byVisitor = failureLimiter({ max: 10, windowMs: 15 * 60 * 1000 });
+  const byAccount = failureLimiter({ max: 50, windowMs: 15 * 60 * 1000 });
   let dummyHash;
+  let deviceSecret;
   let setupCode = '';
 
   const tokenHash = (token) => sha256(token).toString('hex');
@@ -97,13 +101,41 @@ export function createAuth({ db, settings, codes, log = console }) {
     res.cookie(cookieName(role), token, { ...cookieOptions(req), maxAge });
   }
 
-  /** Limits wrong attempts per visitor, and per account unless `account` is empty. */
+  /** Signs the mark of a browser that has signed in to this account. The key is made once and kept in the database. */
+  async function signDevice(account, mark) {
+    if (!deviceSecret) {
+      await db.run(`INSERT INTO settings (key, value) VALUES ('deviceSecret', ?) ON CONFLICT (key) DO NOTHING`, [randomBytes(32).toString('hex')]);
+      deviceSecret = (await db.get(`SELECT value FROM settings WHERE key = 'deviceSecret'`)).value;
+    }
+    return createHmac('sha256', deviceSecret).update(`${account}\n${mark}`).digest('base64url');
+  }
+  const deviceCookie = (account) => `${account.split(':')[0]}_device`;
+
+  /** The mark of a browser that has signed in to this account before, or an empty string. */
+  async function knownDevice(req, account) {
+    const [mark, signature] = readCookie(req, deviceCookie(account)).split('.');
+    if (!mark || !signature) return '';
+    return timingSafeEqual(sha256(signature), sha256(await signDevice(account, mark))) ? mark : '';
+  }
+
+  async function rememberDevice(req, res, account) {
+    const mark = randomBytes(16).toString('base64url');
+    res.cookie(deviceCookie(account), `${mark}.${await signDevice(account, mark)}`, { ...cookieOptions(req), maxAge: 365 * DAY });
+  }
+
+  /**
+   * Limits wrong attempts per visitor, and per account unless `account` is empty. A browser that has
+   * signed in to the account before has a limit of its own, so strangers can't lock its owner out.
+   */
   async function guarded(req, account, attempt) {
-    const keys = [[byAddress, `ip:${req.ip}`], ...(account ? [[byAccount, `account:${account}`]] : [])];
+    const device = account && await knownDevice(req, account);
+    const own = `${account} ${device ? `device:${device}` : `ip:${req.ip}`}`;
+    const keys = device ? [[byVisitor, own]]
+      : [[byAddress, `ip:${req.ip}`], ...(account ? [[byVisitor, own], [byAccount, account]] : [])];
     for (const [limiter, key] of keys) limiter.check(key);
     const result = await attempt();
     if (!result) for (const [limiter, key] of keys) limiter.fail(key);
-    else byAccount.clear(`account:${account}`);
+    else byVisitor.clear(own);
     return result;
   }
 
@@ -115,7 +147,8 @@ export function createAuth({ db, settings, codes, log = console }) {
     async signInRetailer(req, res, { login, password, chosenId }) {
       if (!codes.ways().password) throw new HttpError('SIGN-04', 'Passwords aren’t used here any more. Sign in with a code instead.');
       const contact = codes.contactOf(login);
-      const shops = await guarded(req, `retailer:${contact || login.toLowerCase()}`, async () => {
+      const account = `retailer:${contact || login.toLowerCase()}`;
+      const shops = await guarded(req, account, async () => {
         const named = await db.get('SELECT * FROM retailers WHERE username = ? AND active = 1', [login]);
         const others = contact ? await codes.retailersWith(contact) : [];
         const possible = [...(named ? [named] : []), ...others.filter((retailer) => retailer.id !== named?.id)]
@@ -132,7 +165,10 @@ export function createAuth({ db, settings, codes, log = console }) {
       });
       if (!shops) throw new HttpError('SIGN-02', 'Those details don’t match. Check them and try again.');
       const retailer = chooseFrom(shops, chosenId);
-      if (retailer) await startSession(req, res, 'retailer', retailer.id);
+      if (retailer) {
+        await startSession(req, res, 'retailer', retailer.id);
+        await rememberDevice(req, res, account);
+      }
       return { retailer, shops };
     },
 
@@ -157,6 +193,7 @@ export function createAuth({ db, settings, codes, log = console }) {
       });
       if (!ok) throw new HttpError('SIGN-06', 'That password isn’t right.');
       await startSession(req, res, 'admin');
+      await rememberDevice(req, res, 'admin');
     },
 
     /**
@@ -189,6 +226,7 @@ export function createAuth({ db, settings, codes, log = console }) {
       if (!rowsAffected) throw new HttpError('SIGN-09', 'The portal is already set up. Reload the page to sign in.');
       setupCode = '';
       await startSession(req, res, 'admin');
+      await rememberDevice(req, res, 'admin');
     },
 
     /** Signs out every other admin browser. */
