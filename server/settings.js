@@ -46,6 +46,21 @@ const START = {
     { key: 'cancelled', label: 'Cancelled' },
   ],
 
+  // Orders placed before the cut-off are delivered on the next delivery day. Empty means there's no cut-off.
+  orderCutoff: '11:00',
+  afterCutoff: 'next',
+  deliveryDays: [0, 1, 2, 3, 4, 5, 6], // Sunday is 0.
+
+  plants: [],
+  sapDocType: 'ZSSO',
+  sapSalesOrg: 'BB00',
+  sapChannel: 'OC',
+  sapDivision: '00',
+  sapDescription: 'X',
+  sapText: 'X',
+  sapDate: 'order',
+  sapPo: '{customer}{day}{channel}',
+
   retailerDays: 60,
   adminDays: 14,
 };
@@ -53,6 +68,7 @@ const START = {
 /** Never sent back to the browser. */
 const SECRETS = ['resendKey', 'smtpPassword', 'msg91Key'];
 const ORDER_DETAILS = ['number', 'retailer', 'date', 'business'];
+const PO_DETAILS = ['customer', 'day', 'channel', 'number'];
 const CODE_DETAILS = ['code', 'business', 'minutes'];
 
 /** Puts an order's details into wording such as "Order {number} from {retailer}". */
@@ -74,6 +90,13 @@ const oneOf = (choices, message, code = 'SET-02') => (value) => {
   return value;
 };
 const yesNo = oneOf([true, false], 'Reload the page and try again.', 'FORM-07');
+
+/** Reads a time such as 11:00. Empty means there isn't one. */
+export function timeOfDay(value, label) {
+  const clean = text(value, label, { max: 8 });
+  if (clean && !/^([01]\d|2[0-3]):[0-5]\d$/.test(clean)) throw new HttpError('SET-10', `${label} must be a time, such as 11:00.`);
+  return clean;
+}
 
 const CHECKS = {
   businessName: (value) => text(value, 'Business name', { max: 60, required: true }),
@@ -129,6 +152,31 @@ const CHECKS = {
   codeMessage: wording('Message in the code email', CODE_DETAILS, { max: 1000, multiline: true }),
 
   maxQuantity: (value) => whole(value, 'Largest quantity', { min: 1, max: 1_000_000 }),
+  orderCutoff: (value) => timeOfDay(value, 'Cut-off time'),
+  afterCutoff: oneOf(['next', 'closed'], 'Choose what happens after the cut-off.'),
+  deliveryDays(value) {
+    const days = Array.isArray(value) ? [...new Set(value)].sort() : [];
+    if (!days.length || days.some((day) => ![0, 1, 2, 3, 4, 5, 6].includes(day))) throw new HttpError('SET-11', 'Tick at least one delivery day.');
+    return days;
+  },
+  /** One plant on each line: its code, then its name. */
+  plants(value) {
+    const plants = text(value, 'Plants', { max: 5000, multiline: true }).split('\n').map((line) => line.trim()).filter(Boolean).map((line) => {
+      const [, code, name] = /^(\S+)\s*(.*)$/.exec(line);
+      return { code: text(code, 'Each plant code', { max: 10 }), name: text(name, 'Each plant name', { max: 80 }) };
+    });
+    const twice = plants.find(({ code }, index) => plants.findIndex((plant) => plant.code === code) !== index);
+    if (twice) throw new HttpError('SET-12', `Plant ${twice.code} is listed twice.`);
+    return plants;
+  },
+  sapDocType: (value) => text(value, 'Doc type', { max: 10, required: true }),
+  sapSalesOrg: (value) => text(value, 'Sales organisation', { max: 10, required: true }),
+  sapChannel: (value) => text(value, 'Distribution channel', { max: 10, required: true }),
+  sapDivision: (value) => text(value, 'Division', { max: 10, required: true }),
+  sapDescription: (value) => text(value, 'Description column', { max: 40 }),
+  sapText: (value) => text(value, 'Text column', { max: 40 }),
+  sapDate: oneOf(['order', 'delivery'], 'Choose which date goes to SAP.'),
+  sapPo: wording('PO number', PO_DETAILS, { max: 60 }),
   retailerDays: (value) => whole(value, 'Days retailers stay signed in', { min: 1, max: 365 }),
   adminDays: (value) => whole(value, 'Days you stay signed in', { min: 1, max: 365 }),
 };

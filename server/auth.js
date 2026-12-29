@@ -85,17 +85,18 @@ export function createAuth({ db, settings, codes, log = console }) {
     return hashPassword(password);
   }
 
-  const cookieName = (role) => `${role}_session`;
+  // The team and the main admin both use the admin area, so they share a cookie.
+  const cookieName = (role) => `${role === 'staff' ? 'admin' : role}_session`;
   const cookieOptions = (req) => ({ httpOnly: true, sameSite: 'lax', secure: req.secure, path: '/' });
 
-  async function startSession(req, res, role, retailerId = null) {
+  async function startSession(req, res, role, { retailerId = null, staffId = null, days = settings.values[`${role === 'retailer' ? 'retailer' : 'admin'}Days`] } = {}) {
     const token = randomBytes(32).toString('base64url');
-    const maxAge = settings.values[`${role}Days`] * DAY;
+    const maxAge = days * DAY;
     await db.batch([
       { sql: 'DELETE FROM sessions WHERE expires_at < ?', args: [new Date().toISOString()] },
       {
-        sql: 'INSERT INTO sessions (token_hash, role, retailer_id, expires_at) VALUES (?, ?, ?, ?)',
-        args: [tokenHash(token), role, retailerId, new Date(Date.now() + maxAge).toISOString()],
+        sql: 'INSERT INTO sessions (token_hash, role, retailer_id, staff_id, expires_at) VALUES (?, ?, ?, ?, ?)',
+        args: [tokenHash(token), role, retailerId, staffId, new Date(Date.now() + maxAge).toISOString()],
       },
     ]);
     res.cookie(cookieName(role), token, { ...cookieOptions(req), maxAge });
@@ -166,7 +167,7 @@ export function createAuth({ db, settings, codes, log = console }) {
       if (!shops) throw new HttpError('SIGN-02', 'Those details don’t match. Check them and try again.');
       const retailer = chooseFrom(shops, chosenId);
       if (retailer) {
-        await startSession(req, res, 'retailer', retailer.id);
+        await startSession(req, res, 'retailer', { retailerId: retailer.id });
         await rememberDevice(req, res, account);
       }
       return { retailer, shops };
@@ -181,10 +182,26 @@ export function createAuth({ db, settings, codes, log = console }) {
       const retailer = chooseFrom(shops, chosenId);
       if (retailer) {
         if (!(await codes.use(id))) throw new HttpError('CODE-08', 'That code has already been used. Ask for a new one.');
-        await startSession(req, res, 'retailer', retailer.id);
+        await startSession(req, res, 'retailer', { retailerId: retailer.id });
       }
       return { retailer, shops };
     },
+
+    /** Signs in someone from the team, with the username and password the admin gave them. */
+    async signInStaff(req, res, { username, password }) {
+      const account = `staff:${username.toLowerCase()}`;
+      const person = await guarded(req, account, async () => {
+        const found = await db.get('SELECT * FROM staff WHERE username = ? AND active = 1', [username]);
+        dummyHash ??= await hashPassword('unused');
+        return await passwordMatches(password, found?.password_hash ?? dummyHash) && found;
+      });
+      if (!person) throw new HttpError('SIGN-13', 'That username and password don’t match. Check them and try again.');
+      await startSession(req, res, 'staff', { staffId: person.id });
+      await rememberDevice(req, res, account);
+    },
+
+    /** Opens the order page for a shop on behalf of someone from the team. It lasts for one working day. */
+    orderFor: (req, res, retailerId) => startSession(req, res, 'retailer', { retailerId, staffId: req.staff.id, days: 0.5 }),
 
     async signInAdmin(req, res, password) {
       const ok = await guarded(req, 'admin', async () => {
@@ -201,7 +218,7 @@ export function createAuth({ db, settings, codes, log = console }) {
      * server's log is needed too, so a stranger who finds the address first can't take over.
      */
     async setupState(req) {
-      if (await adminHash()) return { needed: false };
+      if (await adminHash()) return { needed: false, team: Boolean(await db.get('SELECT id FROM staff WHERE active = 1 LIMIT 1')) };
       const codeNeeded = !isThisComputer(req);
       if (codeNeeded && !setupCode) {
         setupCode = randomPassword(12);
@@ -236,7 +253,7 @@ export function createAuth({ db, settings, codes, log = console }) {
       if (!ok) throw new HttpError('SIGN-08', 'Your current password isn’t right.');
       await db.batch([
         { sql: `UPDATE settings SET value = ? WHERE key = 'adminPassword'`, args: [await hashAdminPassword(next)] },
-        { sql: `DELETE FROM sessions WHERE role = 'admin'`, args: [] },
+        { sql: `DELETE FROM sessions WHERE role = 'admin' OR staff_id = 0`, args: [] },
       ]);
       await startSession(req, res, 'admin');
     },
@@ -244,6 +261,9 @@ export function createAuth({ db, settings, codes, log = console }) {
     signOut: (role) => async (req, res) => {
       const token = readCookie(req, cookieName(role));
       if (token) await db.run('DELETE FROM sessions WHERE token_hash = ?', [tokenHash(token)]);
+      // A shop's page opened from the admin area closes with it.
+      const shop = role === 'admin' && readCookie(req, 'retailer_session');
+      if (shop) await db.run('DELETE FROM sessions WHERE token_hash = ? AND staff_id IS NOT NULL', [tokenHash(shop)]);
       res.clearCookie(cookieName(role), cookieOptions(req));
       res.json({ ok: true });
     },
@@ -252,9 +272,11 @@ export function createAuth({ db, settings, codes, log = console }) {
       const token = readCookie(req, 'retailer_session');
       req.retailer = token && (await db.get(
         `SELECT retailers.id, retailers.name, retailers.username, retailers.email, retailers.phone, retailers.address,
-                retailers.customer_code
-         FROM sessions JOIN retailers ON retailers.id = sessions.retailer_id
-         WHERE token_hash = ? AND role = 'retailer' AND expires_at > ? AND retailers.active = 1`,
+                retailers.customer_code, retailers.sold_to, retailers.plant, retailers.cutoff,
+                CASE WHEN staff_id = 0 THEN 'Admin' ELSE COALESCE(staff.name, '') END AS placed_by
+         FROM sessions JOIN retailers ON retailers.id = sessions.retailer_id LEFT JOIN staff ON staff.id = sessions.staff_id
+         WHERE token_hash = ? AND sessions.role = 'retailer' AND expires_at > ? AND retailers.active = 1
+           AND (COALESCE(staff_id, 0) = 0 OR (staff.active = 1 AND staff.role = 'sales'))`,
         [tokenHash(token), new Date().toISOString()],
       ));
       if (!req.retailer) throw new HttpError('SIGN-01', 'You’ve been signed out. Sign in again to continue.');
@@ -264,11 +286,12 @@ export function createAuth({ db, settings, codes, log = console }) {
     async requireAdmin(req, res, next) {
       const token = readCookie(req, 'admin_session');
       const session = token && (await db.get(
-        `SELECT role FROM sessions WHERE token_hash = ? AND role = 'admin' AND expires_at > ?`,
+        `SELECT sessions.role AS kind, staff.id, staff.name, staff.role FROM sessions LEFT JOIN staff ON staff.id = sessions.staff_id
+         WHERE token_hash = ? AND expires_at > ? AND (sessions.role = 'admin' OR (sessions.role = 'staff' AND staff.active = 1))`,
         [tokenHash(token), new Date().toISOString()],
       ));
       if (!session) throw new HttpError('SIGN-01', 'You’ve been signed out. Reload the page and sign in to continue.');
-      req.isAdmin = true;
+      req.staff = session.kind === 'admin' ? { id: 0, name: 'Admin', role: 'admin' } : { id: session.id, name: session.name, role: session.role };
       next();
     },
   };

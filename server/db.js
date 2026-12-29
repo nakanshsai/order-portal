@@ -40,6 +40,15 @@ const SCHEMA = [
     retailer_id INTEGER,
     expires_at TEXT NOT NULL
   )`,
+  // People who work for the business. `role` decides what they can do in the admin area.
+  `CREATE TABLE IF NOT EXISTS staff (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1
+  )`,
   // One-time sign-in codes. Both the request's id and the code are stored scrambled.
   `CREATE TABLE IF NOT EXISTS sign_in_codes (
     id_hash TEXT PRIMARY KEY,
@@ -122,12 +131,22 @@ const PRODUCT_DETAILS = {
 const ADDED = {
   products: PRODUCT_DETAILS,
   order_items: PRODUCT_DETAILS,
-  retailers: { customer_code: `TEXT NOT NULL DEFAULT ''` },
-  orders: { customer_code: `TEXT NOT NULL DEFAULT ''` },
+  // `customer_code` is SAP's ship-to party. `sold_to` is empty when it's the same, and `cutoff` when it's the usual one.
+  retailers: {
+    customer_code: `TEXT NOT NULL DEFAULT ''`, sold_to: `TEXT NOT NULL DEFAULT ''`, plant: `TEXT NOT NULL DEFAULT ''`, cutoff: `TEXT NOT NULL DEFAULT ''`,
+  },
+  // `placed_by` is the team member who placed it for the shop. `sap_at` is when it was put in a file for SAP.
+  orders: {
+    customer_code: `TEXT NOT NULL DEFAULT ''`, sold_to: `TEXT NOT NULL DEFAULT ''`, plant: `TEXT NOT NULL DEFAULT ''`,
+    delivery_date: `TEXT NOT NULL DEFAULT ''`, placed_by: `TEXT NOT NULL DEFAULT ''`, sap_at: `TEXT NOT NULL DEFAULT ''`,
+  },
+  // The team member who signed in. On a retailer's session, the one ordering for them. 0 is the main admin.
+  sessions: { staff_id: 'INTEGER' },
 };
 
 // These need the added columns. An empty code can repeat, but a real one belongs to one row.
-const UNIQUE_CODES = [
+const LATE_INDEXES = [
+  `CREATE INDEX IF NOT EXISTS orders_delivery ON orders (delivery_date)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS products_sap_sku ON products (sap_sku COLLATE NOCASE) WHERE sap_sku != ''`,
   `CREATE UNIQUE INDEX IF NOT EXISTS retailers_customer_code ON retailers (customer_code COLLATE NOCASE) WHERE customer_code != ''`,
 ];
@@ -145,7 +164,7 @@ async function upgrade(client) {
       }
     }
   }
-  await client.batch(UNIQUE_CODES, 'write');
+  await client.batch(LATE_INDEXES, 'write');
 }
 
 /**

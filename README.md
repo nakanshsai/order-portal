@@ -26,11 +26,14 @@ Everything in this table is in the admin area, and changes apply straight away.
 | Email subjects and message | Settings, Email wording |
 | How retailers sign in: codes by email or SMS, passwords, the code email's wording | Settings, Retailer sign-in |
 | Order numbers, largest quantity, order steps | Settings, Orders |
+| The cut-off time, delivery days, and what happens after the cut-off | Settings, Delivery and cut-off |
+| Logins for the sales team and the warehouse | Settings, Team |
+| The fixed columns of the SAP file, its PO number, and the list of plants | Settings, SAP file |
 | How long people stay signed in | Settings, Staying signed in |
 | One product's SAP SKU ID, name, brand, category (MC), pack size or MRP | Products, Edit |
 | Many products at once | Products, Download products, then Import products |
 | Which products can be ordered | Products, the switch beside each one, or tick several |
-| A retailer's entity name, customer code, email, phone, username or password | Retailers, Edit |
+| A retailer's entity name, SAP ship-to party, sold-to party, plant, own cut-off, email, phone, username or password | Retailers, Edit |
 
 ## Product and retailer masters
 
@@ -38,14 +41,42 @@ Both can be filled from a list exported from SAP. Copy the rows with their headi
 
 | Master | Headings it understands | How a row finds what's already here |
 | --- | --- | --- |
-| Products | SAP SKU ID, Name, Brand, MC (or Category), Pack size, MRP, Unit, Active | By SKU code or SAP SKU ID, or by the same name if there's no SAP SKU ID yet |
-| Retailers | Customer code, Entity name, Email, Phone, Address, Username, Password, Active | By username or customer code, or by the same name if there's no customer code yet |
+| Products | SAP SKU ID (or Article), SKU, Name, Brand, MC (or Category), Pack size, MRP, Unit, Active | By SKU code or SAP SKU ID, or by the same name if there's no SAP SKU ID yet |
+| Retailers | Ship-to party (or Customer code), Sold-to party, Plant code, Cut-off time, Entity name, Email, Phone, Address, Username, Password, Active | By username or ship-to party, or by the same name if there's no ship-to party yet |
 
 The Products page lists what is still missing, such as MRP or SAP SKU ID. Past orders keep the pack size and MRP they were placed with.
 
 Format long codes and phone numbers as Text in Excel before copying, or Excel shortens them. The import refuses shortened ones.
 
 **Changing many SKU codes:** choose **Download products** and open the file in Excel or Google Sheets. Type each new code under **New SKU**, leave the old code where it is, then import the file. Past orders keep the code they were placed with.
+
+The ship-to party tells shops apart, so each belongs to one retailer. Shops can share a sold-to party. Leave it empty when it's the same as the ship-to party.
+
+## Delivery and the cut-off
+
+An order placed before the cut-off is delivered on the next delivery day. With a cut-off of 11:00, an order before 11 am on the 29th is for the 30th, and one from 11 am is for the 31st. The time is in the portal's own time zone, under Settings, Business. A shop can order as often as it likes in a day.
+
+If the cut-off passes while a shop is filling in its slip, the portal says so and asks before placing the order for the later day. The sales team isn't held to the cut-off.
+
+## The team
+
+The team signs in at `/admin` with a username. The main admin leaves the username empty.
+
+| Login | Can do |
+| --- | --- |
+| Main admin | Everything |
+| Sales manager | Order for any retailer, add and change products and retailers, see orders and totals, download the SAP file |
+| Warehouse | See orders and totals, change an order's status, download the SAP file |
+
+To order for a shop, choose **New order** on the Orders page. The order shows who placed it. What each login can do is the `ALLOWED` list in `server/app.js`; anything not on it is only for the main admin.
+
+## The SAP file
+
+**Orders, Download for SAP** makes an Excel file (.xlsx) in SAP's upload format for one delivery day, with one row for each product of each order.
+
+- Each order goes in one file only. Orders placed later are in the next file. Tick **Include orders already downloaded** to get everything again.
+- Orders missing a ship-to party, plant or SAP SKU ID are left out and listed, because SAP would refuse them. Cancelled orders are left out too.
+- A shop's second order of the day gets `-2` at the end of its PO number.
 
 ## How retailers sign in
 
@@ -88,7 +119,7 @@ Every problem has its own code, such as `NET-01` for no internet. The code is sh
 | `SYS` | The server and database |
 | `SIGN`, `CODE` | Signing in, and one-time codes |
 | `ORD` | Orders |
-| `FORM`, `PROD`, `SHOP`, `IMP` | Forms, products, retailers and imports |
+| `FORM`, `PROD`, `SHOP`, `TEAM`, `IMP` | Forms, products, retailers, team logins and imports |
 | `SET`, `MAIL` | Settings and emails |
 
 **Without internet,** a retailer can keep filling in the slip, which is saved on their device. Orders can't be placed until the connection is back. The page then carries on by itself. The portal also opens without internet on a device that has opened it before, though products need a connection.

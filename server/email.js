@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import nodemailer from 'nodemailer';
+import { sayDate } from './delivery.js';
 import { fill, splitAddresses } from './settings.js';
 
 const MINUTE = 60 * 1000;
@@ -13,6 +14,7 @@ function describe(order, items, { timeZone, title, intro = '', contact = [] }) {
   const date = placed.toLocaleDateString('en-GB', { timeZone, day: 'numeric', month: 'short', year: 'numeric' });
   const time = placed.toLocaleTimeString('en-GB', { timeZone, hour: 'numeric', minute: '2-digit', hour12: true });
   const { number } = order;
+  const delivery = order.delivery_date && `Delivery on ${sayDate(order.delivery_date)}`;
   const totals = [['Total SKUs', items.length], ['Total quantity', items.reduce((sum, item) => sum + item.qty, 0)]];
   const code = (item) => item.sap_sku || item.sku;
   const about = (item) => [code(item), item.pack_size, item.mrp && `MRP ₹${item.mrp.toLocaleString('en-IN')}`].filter(Boolean).join(', ');
@@ -20,6 +22,7 @@ function describe(order, items, { timeZone, title, intro = '', contact = [] }) {
   const text = [
     title,
     `Order ${number} placed ${date}, ${time}`,
+    ...(delivery ? [delivery] : []),
     ...contact,
     ...(intro ? ['', intro] : []),
     '',
@@ -40,6 +43,7 @@ function describe(order, items, { timeZone, title, intro = '', contact = [] }) {
   const html = `<div style="font-family:Montserrat,Arial,Helvetica,sans-serif;color:#282828;font-size:15px;line-height:1.45;max-width:560px">
 <p style="margin:0;font-size:22px;font-weight:bold">${escapeHtml(title)}</p>
 <p style="margin:4px 0 0">Order <strong style="color:#3b6420">${number}</strong> placed ${date}, ${time}</p>
+${delivery ? `<p style="margin:4px 0 0"><strong>${delivery}</strong></p>` : ''}
 ${contact.map((line) => `<p style="margin:4px 0 0;color:#646b64">${lines(line)}</p>`).join('\n')}
 ${intro ? `<p style="margin:16px 0 0">${lines(intro)}</p>` : ''}
 <table role="presentation" cellspacing="0" cellpadding="0" style="width:100%;border-collapse:collapse;margin:16px 0;border-top:2px solid #78c040">
@@ -64,7 +68,8 @@ export function buildOrderEmail(order, items, values) {
   const { text, html } = describe(order, items, {
     timeZone: values.timeZone,
     title: order.retailer_name,
-    contact: [order.customer_code && `Customer code ${order.customer_code}`, order.retailer_phone, order.retailer_email, order.retailer_address].filter(Boolean),
+    contact: [order.customer_code && `Customer code ${order.customer_code}`, order.retailer_phone, order.retailer_email, order.retailer_address,
+      order.placed_by && `Placed for them by ${order.placed_by}`].filter(Boolean),
   });
   return { subject: fill(values.orderSubject, details(order, values)), text, html };
 }

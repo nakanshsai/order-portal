@@ -62,6 +62,8 @@ export async function busy(button, action, errorBox) {
 
 /** The code people know a product by: SAP's, or the portal's own until that has been added. */
 export const productCode = (item) => item.sap_sku || item.sku;
+/** Both codes, for places where people look a product up by either one. */
+export const productCodes = (item) => [item.sku, item.sap_sku && item.sap_sku !== item.sku && `SAP ${item.sap_sku}`].filter(Boolean);
 export const mrp = (item) => (item.mrp ? `MRP ₹${item.mrp.toLocaleString('en-IN', { minimumFractionDigits: item.mrp % 1 ? 2 : 0 })}` : '');
 
 export const plural = (count, one, many = `${one}s`) => `${count.toLocaleString('en-IN')} ${count === 1 ? one : many}`;
@@ -70,6 +72,12 @@ export const formatDate = (iso) =>
   new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 export const formatTime = (iso) =>
   new Date(iso).toLocaleTimeString('en-GB', { hour: 'numeric', minute: '2-digit', hour12: true }).replace(' ', '\u00a0');
+
+/** A day such as 2026-01-31 as Sat, 31 Jan 2026. */
+export const formatDay = (day) =>
+  new Date(`${day}T00:00:00Z`).toLocaleDateString('en-GB', { timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+/** 14:05 as 2:05 pm. */
+export const sayTime = (time) => formatTime(`2026-01-01T${time}:00`);
 
 /** The order steps, by key. Their names come from the Settings page. */
 export const STATUS = {};
@@ -99,7 +107,7 @@ export function field(label, input, hint) {
 export const slipLines = (items, { detailed = false } = {}) =>
   h('ul', { class: 'slip-lines' }, items.map((item) =>
     h('li', {}, h('span', { class: 'line-name' }, item.name,
-      detailed && h('span', { class: 'sub' }, [productCode(item), item.pack_size, mrp(item)].filter(Boolean).join(', '))),
+      detailed && h('span', { class: 'sub' }, [...productCodes(item), item.pack_size, mrp(item)].filter(Boolean).join(', '))),
       h('span', { class: 'line-qty' }, h('b', {}, String(item.qty)), item.unit && ` ${item.unit}`))));
 
 export const totalQuantity = (items) => items.reduce((sum, item) => sum + item.qty, 0);

@@ -1,5 +1,5 @@
 import { api, ApiError, crashed } from './api.js';
-import { badge, busy, field, formatDate, formatTime, groupBy, h, logo, mrp, plural, problemText, productCode, setStatuses, signInPage, slipLines, slipTotals, STATUS, toast } from './common.js';
+import { badge, busy, field, formatDate, formatDay, formatTime, groupBy, h, logo, mrp, plural, problemText, productCode, setStatuses, signInPage, slipLines, slipTotals, STATUS, toast } from './common.js';
 import { ERRORS, GROUPS } from './errors.js';
 import { randomPassword } from './password.js';
 import { readList } from './read-list.js';
@@ -10,24 +10,31 @@ const root = document.getElementById('app');
 const MAIL = { sent: 'Emailed', pending: 'Sending email', sending: 'Sending email', failed: 'Email failed', preview: 'Saved, not sent' };
 const MAIL_TONE = { sent: 'success', failed: 'failed', preview: 'muted' };
 const mailBadge = (status) => badge(MAIL_TONE[status] ?? 'info', MAIL[status]);
-const NO_FILTERS = { from: '', to: '', retailer: '', status: '', email: '' };
+const NO_FILTERS = { delivery: '', from: '', to: '', retailer: '', status: '', email: '' };
 const filters = { ...NO_FILTERS };
 
 let businessName = '';
 let setup = { needed: false };
-let account = { emailMode: '', failedEmails: 0, failedCodes: { count: 0, error: '' }, signIn: {}, today: '' };
+let account = { emailMode: '', failedEmails: 0, failedCodes: { count: 0, error: '' }, signIn: {}, today: '', nextDelivery: '', plants: [], user: { name: '', role: '' } };
 let totalsDate = '';
+let totalsBy = 'order';
 let justSignedIn = false;
 
 // ---- Shared pieces ----
+
+/** The main admin can do everything. Sales can't change settings or delete. The warehouse handles orders. */
+const isAdmin = () => account.user.role === 'admin';
+const isSales = () => isAdmin() || account.user.role === 'sales';
+const ROLES = { sales: 'Sales manager', warehouse: 'Warehouse' };
+const PAGES = { orders: () => true, totals: () => true, products: isSales, retailers: isSales, emails: isAdmin, settings: isAdmin, help: isAdmin };
 
 const warning = h('div', { role: 'status' });
 const codeMark = (code) => h('span', { class: 'error-code' }, code);
 
 /** Shown on every admin page while a new order's email hasn't reached you, or sign-in codes aren't going out. */
 function drawWarning() {
-  const count = account.failedEmails;
-  const codes = account.failedCodes;
+  const count = isSales() ? account.failedEmails : 0;
+  const codes = isAdmin() ? account.failedCodes : { count: 0 };
   warning.replaceChildren(codes.count ? h('div', { class: 'notice alert failed' },
     h('p', {}, h('b', {}, `${plural(codes.count, 'sign-in code')} couldn’t be sent today.`), ` ${codes.error} `, codeMark('CODE-10')),
     h('a', { class: 'button', href: '#settings' }, 'Open settings')) : '',
@@ -46,15 +53,16 @@ async function refreshAccount() {
 }
 
 function layout(current, ...content) {
-  const link = (key, label) => h('a', { href: `#${key}`, 'aria-current': current === key && 'page' }, label);
+  const link = (key, label) => PAGES[key]() && h('a', { href: `#${key}`, 'aria-current': current === key && 'page' }, label);
   root.replaceChildren(
     h('header', { class: 'top' }, h('div', { class: 'top-inner' },
       h('a', { class: 'brand', href: '#orders' }, logo(businessName)),
       h('nav', { 'aria-label': 'Main' },
         link('orders', 'Orders'), link('totals', 'Totals'), link('products', 'Products'), link('retailers', 'Retailers'), link('emails', 'Emails')),
       h('div', { class: 'who' },
-        h('a', { class: 'text-button', href: '#help', 'aria-current': current === 'help' && 'page' }, 'Help'),
-        h('a', { class: 'text-button', href: '#settings', 'aria-current': current === 'settings' && 'page' }, 'Settings'), h('button', {
+        !isAdmin() && h('span', {}, account.user.name),
+        isAdmin() && h('a', { class: 'text-button', href: '#help', 'aria-current': current === 'help' && 'page' }, 'Help'),
+        isAdmin() && h('a', { class: 'text-button', href: '#settings', 'aria-current': current === 'settings' && 'page' }, 'Settings'), h('button', {
         class: 'text-button', type: 'button',
         onclick: (event) => busy(event.currentTarget, async () => { await api('/admin/logout', { method: 'POST' }); showSignIn(); }),
       }, 'Sign out')))),
@@ -205,16 +213,98 @@ function showSignIn(message) {
     businessName,
     title: 'Admin',
     intro: message ?? `Manage orders, products and retailers for ${businessName}.`,
-    fields: [field('Password', h('input', { id: 'password', name: 'password', type: 'password', required: true, autocomplete: 'current-password' }))],
-    action: async ({ password }) => {
-      await api('/admin/login', { method: 'POST', body: { password } });
+    fields: [
+      setup.team && field('Username', h('input', { id: 'username', name: 'username', maxlength: 80, autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false' }), 'The main admin leaves this empty.'),
+      field('Password', h('input', { id: 'password', name: 'password', type: 'password', required: true, autocomplete: 'current-password' })),
+    ],
+    action: async ({ username, password }) => {
+      await api('/admin/login', { method: 'POST', body: { username, password } });
       justSignedIn = true;
       await route();
       justSignedIn = false;
     },
   }));
-  document.getElementById('password').focus();
+  root.querySelector('input').focus();
   settled();
+}
+
+// ---- Ordering for a shop, and the file for SAP ----
+
+/** Choose a shop, then carry on in the same order page its owner uses. */
+function chooseShop(retailers) {
+  const shops = retailers.filter((r) => r.active);
+  const error = h('p', { class: 'error', role: 'alert' });
+  const buttons = shops.map((shop) => {
+    const button = h('button', { class: 'shop', type: 'button', onclick: () => busy(button, async () => {
+      await api('/admin/order-for', { method: 'POST', body: { retailer: shop.id } });
+      location.href = '/';
+    }, error) }, h('b', {}, shop.name), h('span', { class: 'sub' }, [shop.customer_code, shop.address].filter(Boolean).join(', ')));
+    return h('li', {}, button);
+  });
+  const dialog = openDialog(h('div', { class: 'sheet' }, h('h2', {}, 'Which retailer is this order for?'),
+    shops.length > 0 && searchBox('Search retailers', shops, buttons, { search: createSearch(shops, SHOP_FIELDS) }),
+    shops.length ? h('ul', { class: 'shops' }, buttons) : h('p', {}, 'Add a retailer first.'), error,
+    h('div', { class: 'actions' }, h('button', { class: 'button', type: 'button', onclick: () => dialog.close() }, 'Cancel'))), 'New order');
+}
+
+const SHOP_FIELDS = [['name', 3], ['customer_code', 2], ['sold_to', 2], ['username', 2], ['email', 1], ['phone', 1], ['address', 1]];
+const XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+const saveFile = (blob, name) => {
+  const link = h('a', { href: URL.createObjectURL(blob), download: name });
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+};
+
+/** Downloads one delivery day's orders in SAP's upload format, and says which ones SAP would refuse. */
+function sapDialog() {
+  const day = input('date', filters.delivery || account.nextDelivery, { type: 'date', required: true, onchange: () => check() });
+  const plant = plantBox('', 'All plants', () => check());
+  const again = h('input', { type: 'checkbox', onchange: () => check() });
+  const state = h('div', { class: 'sap-state', role: 'status' });
+  const error = h('p', { class: 'error', role: 'alert' });
+  const choice = () => ({ date: day.value, plant: plant.value.trim(), again: again.checked });
+  let latest = 0;
+
+  async function check() {
+    const turn = ++latest;
+    button.disabled = true;
+    error.replaceChildren();
+    if (!day.value) return;
+    try {
+      const { orders, lines, incomplete, already } = await api(`/admin/sap?${new URLSearchParams(choice())}`);
+      if (turn !== latest) return;
+      button.disabled = !orders;
+      state.replaceChildren(
+        h('p', {}, orders ? [h('b', {}, plural(orders, 'order')), ` with ${plural(lines, 'line')}, ready for SAP.`] : 'No new orders are ready for this day.',
+          already > 0 && !again.checked && ` ${plural(already, 'order')} already downloaded.`),
+        incomplete.length ? h('div', { class: 'notice warning' },
+          h('p', {}, h('b', {}, `${plural(incomplete.length, 'order')} left out, because SAP needs more details:`)),
+          h('ul', {}, incomplete.map(({ number, name, missing }) => h('li', {}, `${number}, ${name}: ${missing.join('; ')}`))),
+          h('p', {}, 'Add these under Products or Retailers, then download again.')) : '');
+    } catch (thrown) {
+      if (turn === latest) error.replaceChildren(problemText(thrown instanceof ApiError ? thrown : await crashed(thrown)));
+    }
+  }
+
+  const button = h('button', { class: 'button primary', type: 'button', onclick: () => busy(button, async () => {
+    saveFile(await api('/admin/sap', { method: 'POST', body: choice(), file: XLSX }), `sap-orders-${day.value}.xlsx`);
+    toast('SAP file downloaded. These orders won’t be in the next one.');
+    again.checked = false;
+  }, error).then(check) }, 'Download SAP file');
+  const dialog = openDialog(h('div', { class: 'sheet' }, h('h2', {}, 'Download orders for SAP'),
+    h('div', { class: 'pair' }, field('Delivery day', day), field('Plant', plant)),
+    h('label', { class: 'check' }, again, 'Include orders already downloaded'), state, error,
+    h('div', { class: 'actions' }, h('button', { class: 'button', type: 'button', onclick: () => dialog.close() }, 'Close'), button)), 'Download orders for SAP');
+  dialog.addEventListener('close', () => route());
+  check();
+}
+
+/** The plants from Settings to choose from, or a box to type in while there's no list. */
+function plantBox(value, none, onchange) {
+  if (!account.plants.length) return input('plant', value, { maxlength: 10, onchange, placeholder: none });
+  const known = account.plants.some(({ code }) => code === value);
+  return h('select', { id: 'f-plant', name: 'plant', value, onchange }, option('', none),
+    value && !known && option(value, value), account.plants.map(({ code, name }) => option(code, [code, name].filter(Boolean).join(' '))));
 }
 
 // ---- Orders ----
@@ -261,10 +351,12 @@ async function showOrders() {
     const mail = h('td', {}, mailState(order));
     const row = h('tr', {},
       h('td', {}, h('button', { class: 'serial serial-button', type: 'button', 'aria-label': `Open order ${order.number}`, onclick: () => openOrder(order, mail) }, String(order.number))),
-      h('td', { class: 'nowrap' }, formatDate(order.created_at), h('span', { class: 'sub' }, formatTime(order.created_at))),
+      h('td', { class: 'nowrap' }, formatDate(order.created_at), h('span', { class: 'sub' }, formatTime(order.created_at)),
+        order.delivery_date && h('span', { class: 'sub' }, `For ${formatDay(order.delivery_date)}`)),
       h('td', { class: 'wide' }, h('b', {}, order.retailer_name),
         h('span', { class: 'sub' }, order.items.slice(0, 4).map((i) => `${i.name} ${i.qty}`).join(', '),
-          order.items.length > 4 && ` and ${order.items.length - 4} more`)),
+          order.items.length > 4 && ` and ${order.items.length - 4} more`),
+        (order.placed_by || order.sap_at) && h('span', { class: 'sub' }, [order.placed_by && `Placed by ${order.placed_by}`, order.sap_at && 'In a SAP file'].filter(Boolean).join('. '))),
       mail,
       h('td', { class: 'last' }, statusSelect(order)));
     row.dataset.id = order.id;
@@ -289,14 +381,16 @@ async function showOrders() {
       return h('li', {},
         h('div', {}, h('b', {}, label), h('span', { class: `sub mail-${email?.status}` }, state),
           email?.status === 'failed' && h('span', { class: 'sub' }, `${email.error} `, codeMark('MAIL-04'))),
-        account.emailMode !== 'preview' && send);
+        account.emailMode !== 'preview' && isSales() && send);
     }
 
     const dialog = openDialog(h('div', { class: 'slip' },
       h('div', { class: 'slip-head' }, h('h2', {}, order.retailer_name), h('p', { class: 'serial' }, String(order.number))),
       h('p', { class: 'slip-meta' }, `${formatDate(order.created_at)}, ${formatTime(order.created_at)}`),
+      h('p', { class: 'slip-delivery' }, [order.delivery_date && `Delivery on ${formatDay(order.delivery_date)}`, order.plant && `plant ${order.plant}`,
+        order.placed_by && `placed by ${order.placed_by}`, order.sap_at && `in the SAP file of ${formatDate(order.sap_at.split(' ')[0])}, ${formatTime(order.sap_at.split(' ')[0])}`].filter(Boolean).join(', ')),
       (order.customer_code || order.retailer_phone || order.retailer_address) && h('p', {},
-        [order.customer_code && `Customer code ${order.customer_code}`, order.retailer_phone, order.retailer_address].filter(Boolean).join(', ')),
+        [order.customer_code && `Ship-to party ${order.customer_code}`, order.retailer_phone, order.retailer_address].filter(Boolean).join(', ')),
       slipLines(order.items, { detailed: true }), slipTotals(order.items),
       order.note && h('p', { class: 'slip-note' }, order.note),
       h('ul', { class: 'mail-list' }, mailLine('order', 'Email to you'), mailLine('copy', 'Copy to retailer')),
@@ -331,14 +425,17 @@ async function showOrders() {
     return field(label, control);
   };
 
-  const grid = table(['Order', 'Placed', 'Retailer and items', 'Email', 'Status'], []);
+  const grid = table(['Order', 'Placed and delivery', 'Retailer and items', 'Email', 'Status'], []);
   grid.querySelector('tbody').replaceWith(list);
   layout('orders',
-    h('div', { class: 'page-head' }, h('h1', {}, 'Orders'), h('div', { class: 'actions' }, csv)),
-    account.emailMode === 'preview' && h('p', { class: 'notice warning' }, 'Emails aren’t being sent yet. You can read each one on the ', h('a', { href: '#emails' }, 'Emails page'), ', and turn sending on in ', h('a', { href: '#settings' }, 'Settings'), '.'),
+    h('div', { class: 'page-head' }, h('h1', {}, 'Orders'), h('div', { class: 'actions' }, csv,
+      h('button', { class: 'button', type: 'button', onclick: sapDialog }, 'Download for SAP'),
+      isSales() && h('button', { class: 'button primary', type: 'button', onclick: () => chooseShop(retailers) }, 'New order'))),
+    account.emailMode === 'preview' && isAdmin() && h('p', { class: 'notice warning' }, 'Emails aren’t being sent yet. You can read each one on the ', h('a', { href: '#emails' }, 'Emails page'), ', and turn sending on in ', h('a', { href: '#settings' }, 'Settings'), '.'),
     h('div', { class: 'filters' },
-      filter('from', 'From', h('input', { type: 'date', value: filters.from })),
-      filter('to', 'To', h('input', { type: 'date', value: filters.to })),
+      filter('delivery', 'Delivery day', h('input', { type: 'date', value: filters.delivery })),
+      filter('from', 'Placed from', h('input', { type: 'date', value: filters.from })),
+      filter('to', 'Placed to', h('input', { type: 'date', value: filters.to })),
       filter('retailer', 'Retailer', h('select', { value: filters.retailer }, option('', 'All retailers'), retailers.map((r) => option(String(r.id), r.name)))),
       filter('status', 'Status', h('select', { value: filters.status }, option('', 'Any status'), Object.entries(STATUS).map(([v, l]) => option(v, l)))),
       filter('email', 'Email', h('select', { value: filters.email }, option('', 'Any'), option('failed', 'Failed')))),
@@ -399,22 +496,23 @@ function shiftDay(date, days) {
 
 async function showTotals() {
   totalsDate ||= account.today;
-  const totals = await api(`/admin/totals?date=${totalsDate}`);
+  const totals = await api(`/admin/totals?${new URLSearchParams({ date: totalsDate, by: totalsBy })}`);
   const go = (date) => { totalsDate = date; route(); };
   const step = (days, label) => h('button', { class: 'button', type: 'button', onclick: () => go(shiftDay(totalsDate, days)) }, label);
+  const by = h('select', { value: totalsBy, 'aria-label': 'Count orders by', onchange: () => { totalsBy = by.value; route(); } }, option('order', 'By day ordered'), option('delivery', 'By delivery day'));
   const picker = h('input', { type: 'date', value: totalsDate, 'aria-label': 'Day', onchange: () => { if (picker.value) go(picker.value); } });
 
   layout('totals',
     h('div', { class: 'page-head' }, h('h1', {}, 'Daily totals'),
-      h('div', { class: 'actions day-picker' }, step(-1, 'Previous day'), picker, step(1, 'Next day'),
+      h('div', { class: 'actions day-picker' }, by, step(-1, 'Previous day'), picker, step(1, 'Next day'),
         totalsDate !== account.today && h('button', { class: 'text-button', type: 'button', onclick: () => go(account.today) }, 'Today'))),
     totals.products.length ? [
-      h('p', { class: 'summary' }, `${plural(totals.orders, 'order')} from ${plural(totals.retailers, 'retailer')} on ${formatDate(`${totalsDate}T12:00:00`)}. Orders marked ${STATUS.cancelled} aren’t counted.`),
+      h('p', { class: 'summary' }, `${plural(totals.orders, 'order')} from ${plural(totals.retailers, 'retailer')} ${totalsBy === 'delivery' ? 'for delivery on' : 'on'} ${formatDate(`${totalsDate}T12:00:00`)}. Orders marked ${STATUS.cancelled} aren’t counted.`),
       table(['Product', 'Total', 'Ordered by'], totals.products.map((p) => h('tr', {},
         h('td', {}, h('b', {}, p.name), h('span', { class: 'sub code' }, productCode(p))),
         h('td', { class: 'nowrap total' }, h('b', {}, p.qty.toLocaleString('en-IN')), p.unit && ` ${p.unit}`),
         h('td', { class: 'wide' }, h('ul', { class: 'buyers' }, p.retailers.map((r) => h('li', {}, `${r.name} `, h('b', {}, r.qty.toLocaleString('en-IN'))))))))),
-    ] : h('p', { class: 'empty' }, `No orders on ${formatDate(`${totalsDate}T12:00:00`)}.`));
+    ] : h('p', { class: 'empty' }, `No orders ${totalsBy === 'delivery' ? 'for delivery ' : ''}on ${formatDate(`${totalsDate}T12:00:00`)}.`));
 }
 
 // ---- Products ----
@@ -431,7 +529,7 @@ async function showProducts() {
       fields: [
         field('Product name', input('name', product?.name, { required: true, maxlength: 120 })),
         h('div', { class: 'pair' },
-          field('SAP SKU ID', input('sap_sku', product?.sap_sku, { required: !product, maxlength: 40 }), 'The material number in SAP.'),
+          field('SAP SKU ID', input('sap_sku', product?.sap_sku, { required: !product, maxlength: 40 }), 'Also called Article or material number.'),
           product && field('SKU code', input('sku', product.sku, { maxlength: 40 }), 'The portal’s own code. Leave it empty to use the SAP one.')),
         h('div', { class: 'pair' },
           field('Brand', input('brand', product?.brand, { maxlength: 60, list: 'known-brand' })),
@@ -446,7 +544,7 @@ async function showProducts() {
         await api(product ? `/admin/products/${product.id}` : '/admin/products', { method: product ? 'PUT' : 'POST', body: { ...values, was: product } });
         return () => toast(product ? 'Changes saved.' : `${values.name} added.`);
       },
-      remove: product && (() => confirmDelete([product])),
+      remove: product && isAdmin() && (() => confirmDelete([product])),
     });
   }
 
@@ -465,7 +563,7 @@ async function showProducts() {
 
   const importList = () => importDialog({
     title: 'Import products',
-    intro: 'Copy your rows from Excel or Google Sheets, with their headings, and paste them here. Use any of these headings: SAP SKU ID, Name, Brand, MC (or Category), Pack size, MRP, Unit. Products already here are matched by their code, or by the same name if they have no SAP SKU ID yet, and updated. Columns you leave out and empty cells stay as they are. To clear something, edit the product.',
+    intro: 'Copy your rows from Excel or Google Sheets, with their headings, and paste them here. Use any of these headings: SAP SKU ID (or Article), SKU code, Name, Brand, MC (or Category), Pack size, MRP, Unit. Products already here are matched by their code, or by the same name if they have no SAP SKU ID yet, and updated. Columns you leave out and empty cells stay as they are. To clear something, edit the product.',
     placeholder: 'SAP SKU ID, Name, Brand, MC, Pack size, MRP\n100234, Plum cake 200g, Nilgiris, Cakes, 200 g, 120',
     save: async (pasted) => {
       const { count, added } = await api('/admin/products/import', { method: 'POST', body: { table: pasted } });
@@ -517,7 +615,7 @@ async function showProducts() {
   const tickedActions = h('div', { class: 'actions' },
     bulkButton('Make active', switchAll('activate', 'active')),
     bulkButton('Make inactive', switchAll('deactivate', 'inactive')),
-    bulkButton('Delete', confirmDelete, true));
+    isAdmin() && bulkButton('Delete', confirmDelete, true));
 
   function drawTicked() {
     // A product hidden by the search is never changed without being seen.
@@ -535,7 +633,7 @@ async function showProducts() {
     boxes.set(p, box);
     const row = h('tr', {},
       h('td', { class: 'wide' }, h('label', { class: 'check' }, box, h('span', {}, h('b', {}, p.name), p.brand && h('span', { class: 'sub' }, p.brand)))),
-      h('td', { class: 'code' }, p.sap_sku || p.sku, !p.sap_sku && h('span', { class: 'sub' }, 'No SAP SKU ID yet')),
+      h('td', { class: 'code' }, p.sku, p.sap_sku !== p.sku && h('span', { class: 'sub' }, p.sap_sku ? `SAP ${p.sap_sku}` : 'No SAP SKU ID yet')),
       h('td', {}, p.category),
       h('td', { class: 'nowrap' }, p.pack_size, h('span', { class: 'sub' }, mrp(p))));
     row.append(
@@ -551,7 +649,7 @@ async function showProducts() {
       h('button', { class: 'button', type: 'button', onclick: importList }, 'Import products'),
       h('button', { class: 'button primary', type: 'button', onclick: () => edit() }, 'Add product'))),
     products.length
-      ? [count, searchBox('Search by name, brand, category or code', products, rows, { after: drawTicked }), h('div', { class: 'bulk' }, h('label', { class: 'check' }, all, tickedCount), tickedActions), table(['Product', 'SAP SKU ID', 'Category', 'Pack and MRP', 'Ordering', ''], rows, { editable: true })]
+      ? [count, searchBox('Search by name, brand, category or code', products, rows, { after: drawTicked }), h('div', { class: 'bulk' }, h('label', { class: 'check' }, all, tickedCount), tickedActions), table(['Product', 'SKU and SAP code', 'Category', 'Pack and MRP', 'Ordering', ''], rows, { editable: true })]
       : h('p', { class: 'empty' }, 'No products yet. Add them one at a time, or import your whole list from Excel.'));
 }
 
@@ -602,7 +700,12 @@ async function showRetailers() {
       action: retailer ? 'Save changes' : 'Add retailer',
       fields: [
         field('Entity name', input('name', retailer?.name, { required: true, maxlength: 120 }), 'As in your customer master. They see it when they sign in.'),
-        field('Customer code (optional)', input('customer_code', retailer?.customer_code, { maxlength: 40 }), 'From SAP.'),
+        h('div', { class: 'pair' },
+          field('SAP ship-to party', input('customer_code', retailer?.customer_code, { maxlength: 40 }), 'The shop’s own customer code in SAP.'),
+          field('Sold-to party (optional)', input('sold_to', retailer?.sold_to, { maxlength: 40 }), 'Only if it’s different from the ship-to party.')),
+        h('div', { class: 'pair' },
+          field('Plant code', plantBox(retailer?.plant ?? '', 'Not set'), 'The SAP plant that supplies this shop.'),
+          field('Cut-off time (optional)', input('cutoff', retailer?.cutoff, { type: 'time' }), 'Only if it’s different from the usual one.')),
         h('div', { class: 'pair' },
           field('Email', input('email', retailer?.email, { type: 'email', maxlength: 200 })),
           field('Phone', input('phone', retailer?.phone, { type: 'tel', maxlength: 40 }))),
@@ -617,7 +720,7 @@ async function showRetailers() {
         const { username } = await api(retailer ? `/admin/retailers/${retailer.id}` : '/admin/retailers', { method: retailer ? 'PUT' : 'POST', body: { ...values, was: retailer } });
         return () => (values.password || !retailer ? shareDetails({ ...values, username }) : toast('Changes saved.'));
       },
-      remove: retailer && (() => formDialog({
+      remove: retailer && isAdmin() && (() => formDialog({
         title: `Delete ${retailer.name}?`,
         action: 'Delete',
         danger: true,
@@ -645,8 +748,8 @@ async function showRetailers() {
 
   const importList = () => importDialog({
     title: 'Import retailers',
-    intro: 'Copy your rows from Excel or Google Sheets, with their headings, and paste them here. Use any of these headings: Customer code, Entity name, Email, Phone, Address, Username, Password. Retailers already here are matched by username or customer code, or by the same name if they have no customer code yet, and updated. Columns you leave out and empty cells stay as they are. Usernames you leave out are created. So are passwords, for anyone who can’t be sent a sign-in code. That takes a while for a long list, so keep this page open.',
-    placeholder: 'Customer code, Entity name, Email, Phone, Address\n100234, Sharma Stores, sharma@example.com, 98200 00000, Anna Nagar',
+    intro: 'Copy your rows from Excel or Google Sheets, with their headings, and paste them here. Use any of these headings: Ship-to party (or Customer code), Sold-to party, Plant code, Cut-off time, Entity name, Email, Phone, Address, Username, Password. Retailers already here are matched by username or ship-to party, or by the same name if they have no ship-to party yet, and updated. Columns you leave out and empty cells stay as they are. Usernames you leave out are created. So are passwords, for anyone who can’t be sent a sign-in code. That takes a while for a long list, so keep this page open.',
+    placeholder: 'Ship-to party, Plant code, Entity name, Email, Phone, Address\n100234, 1000, Sharma Stores, sharma@example.com, 98200 00000, Anna Nagar',
     save: async (pasted) => {
       // Scrambling 200 passwords can take minutes on a small server, and this reply is the only time they're shown.
       const { count, added, credentials } = await api('/admin/retailers/import', { method: 'POST', body: { table: pasted }, timeout: 300_000 });
@@ -660,7 +763,8 @@ async function showRetailers() {
   const rows = retailers.map((r) => {
     const row = h('tr', { class: !r.active && 'off' },
       h('td', { class: 'wide' }, h('b', {}, r.name), r.address && h('span', { class: 'sub' }, r.address)),
-      h('td', { class: 'code' }, r.customer_code || h('span', { class: 'sub' }, 'No customer code yet')),
+      h('td', { class: 'code' }, r.customer_code || h('span', { class: 'sub' }, 'No ship-to party yet'),
+        h('span', { class: 'sub' }, [r.sold_to && `Sold to ${r.sold_to}`, r.plant ? `Plant ${r.plant}` : 'No plant yet', r.cutoff && `Cut-off ${r.cutoff}`].filter(Boolean).join(', '))),
       h('td', { class: 'wide' }, r.email, r.phone && h('span', { class: 'sub' }, r.phone)),
       h('td', {}, waysIn(r).join(', '), h('span', { class: 'sub' }, r.username)),
       h('td', {}, !r.active ? badge('failed', 'Blocked') : waysIn(r).length ? badge('success', 'Can order') : badge('warning', 'No way to sign in')),
@@ -674,15 +778,15 @@ async function showRetailers() {
       h('button', { class: 'button', type: 'button', onclick: importList }, 'Import retailers'),
       h('button', { class: 'button primary', type: 'button', onclick: () => edit() }, 'Add retailer'))),
     retailers.length
-      ? [searchBox('Search retailers', retailers, rows, { search: createSearch(retailers, [['name', 3], ['customer_code', 2], ['username', 2], ['email', 1], ['phone', 1], ['address', 1]]) }),
-        table(['Retailer', 'Customer code', 'Contact', 'Signs in with', 'Access', ''], rows, { editable: true })]
+      ? [searchBox('Search retailers', retailers, rows, { search: createSearch(retailers, SHOP_FIELDS) }),
+        table(['Retailer', 'SAP codes', 'Contact', 'Signs in with', 'Access', ''], rows, { editable: true })]
       : h('p', { class: 'empty' }, 'No retailers yet. Add them one at a time, or import your list from Excel. Then each one can sign in and order.'));
 }
 
 // ---- Settings ----
 
 async function showSettings() {
-  let { settings } = await api('/admin/settings');
+  let [{ settings }, { staff }] = await Promise.all([api('/admin/settings'), api('/admin/staff')]);
 
   async function put(body) {
     ({ settings } = await api('/admin/settings', { method: 'PUT', body }));
@@ -769,6 +873,69 @@ async function showSettings() {
       field('Message in the retailer’s copy', h('textarea', { id: 'f-copyMessage', name: 'copyMessage', rows: 3, required: true, maxlength: 1000, value: settings.copyMessage })),
     ],
   });
+
+  const delivery = part('Delivery and cut-off', 'When retailers’ orders are delivered. The sales team can order for the next delivery day at any time.', {
+    fields: () => [
+      field('Cut-off time', input('orderCutoff', settings.orderCutoff, { type: 'time' }), 'Orders placed before this are delivered on the next delivery day. Leave it empty for no cut-off. A retailer can have a different one under Retailers, Edit.'),
+      field('After the cut-off', h('select', { id: 'f-afterCutoff', name: 'afterCutoff', value: settings.afterCutoff },
+        option('next', 'Take orders for the delivery day after that'), option('closed', 'Stop retailers ordering until midnight'))),
+      h('div', { class: 'field', role: 'group', 'aria-label': 'Delivery days' }, h('b', {}, 'Delivery days'),
+        h('div', { class: 'days' }, ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((label, index) =>
+          checkbox(`day-${(index + 1) % 7}`, label, settings.deliveryDays.includes((index + 1) % 7))))),
+    ],
+    save: ({ orderCutoff, afterCutoff, ...days }) => put({ orderCutoff, afterCutoff, deliveryDays: Object.keys(days).map((name) => Number(name.slice(4))) }),
+  });
+
+  const sap = part('SAP file', 'What goes in each column of the file from Orders, Download for SAP. Ship-to party and plant come from the retailer, and Article from the product.', {
+    fields: () => [
+      h('div', { class: 'pair' },
+        field('Doc type', input('sapDocType', settings.sapDocType, { required: true, maxlength: 10 })),
+        field('Sales organisation', input('sapSalesOrg', settings.sapSalesOrg, { required: true, maxlength: 10 }))),
+      h('div', { class: 'pair' },
+        field('Distribution channel', input('sapChannel', settings.sapChannel, { required: true, maxlength: 10 })),
+        field('Division', input('sapDivision', settings.sapDivision, { required: true, maxlength: 10 }))),
+      h('div', { class: 'pair' },
+        field('Description column', input('sapDescription', settings.sapDescription, { maxlength: 40 })),
+        field('Text column', input('sapText', settings.sapText, { maxlength: 40 }))),
+      field('Date column', h('select', { id: 'f-sapDate', name: 'sapDate', value: settings.sapDate }, option('order', 'The day it was ordered'), option('delivery', 'The delivery day'))),
+      field('PO number', input('sapPo', settings.sapPo, { required: true, maxlength: 60 }), 'You can use {customer}, {day}, {channel} and {number}, the order number. {day} is the date the way Excel counts it, such as 46178. A shop’s second order of the day gets -2 at the end, unless you use {number}.'),
+      field('Plants', h('textarea', { id: 'f-plants', name: 'plants', rows: 6, maxlength: 5000, value: settings.plants.map(({ code, name }) => `${code} ${name}`.trim()).join('\n') }), 'One on each line: the plant code, then its name. You can paste the two columns from Excel.'),
+    ],
+  });
+
+  function editPerson(person) {
+    const secretBox = input('password', person ? '' : randomPassword(10), { required: !person, minlength: 8, maxlength: 200, autocapitalize: 'none', spellcheck: 'false' });
+    formDialog({
+      title: person ? 'Edit team member' : 'Add team member',
+      action: person ? 'Save changes' : 'Add team member',
+      fields: [
+        field('Name', input('name', person?.name, { required: true, maxlength: 60 }), 'Shown on the orders they place.'),
+        field('Can do', h('select', { id: 'f-role', name: 'role', value: person?.role ?? 'sales' },
+          option('sales', 'Sales manager: orders for any retailer, products, retailers, SAP file'), option('warehouse', 'Warehouse: see orders, change their status, SAP file'))),
+        field('Username', input('username', person?.username, { required: true, maxlength: 80, autocapitalize: 'none', spellcheck: 'false' })),
+        field(person ? 'New password' : 'Password', secretBox, person ? 'Leave empty to keep the current one. A new one signs them out everywhere.' : 'At least 8 characters.'),
+        person && checkbox('active', 'Allowed to sign in', person.active === 1),
+      ],
+      save: async (values) => {
+        await api(person ? `/admin/staff/${person.id}` : '/admin/staff', { method: person ? 'PUT' : 'POST', body: values });
+        setup.team = true;
+        return () => {
+          if (!values.password) return toast('Changes saved.');
+          const details = [`${businessName} admin area`, `${location.origin}/admin`, `Username: ${values.username}\nPassword: ${values.password}`].join('\n');
+          const dialog = openDialog(h('div', { class: 'sheet' }, h('h2', {}, `Sign-in details for ${values.name}`),
+            h('p', {}, 'Send these to them now. For safety the password isn’t shown again.'), h('p', { class: 'details' }, details),
+            h('div', { class: 'actions' }, h('button', { class: 'button', type: 'button', onclick: () => dialog.close() }, 'Close'), copyButton('Copy details', details))), 'Sign-in details');
+        };
+      },
+    });
+  }
+  const team = h('section', { class: 'settings-part' },
+    h('div', {}, h('h2', {}, 'Team'), h('p', { class: 'hint' }, 'Logins for the sales team and the warehouse. They sign in on this same admin page, with a username. Only you can change settings, delete things or manage the team.')),
+    h('div', { class: 'team' },
+      staff.length ? h('ul', { class: 'mail-list' }, staff.map((person) => h('li', {},
+        h('div', {}, h('b', {}, person.name), h('span', { class: 'sub' }, [ROLES[person.role], person.username, !person.active && 'blocked'].filter(Boolean).join(', '))),
+        h('button', { class: 'button', type: 'button', 'aria-label': `Edit ${person.name}`, onclick: () => editPerson(person) }, 'Edit')))) : h('p', {}, 'Nobody yet.'),
+      h('div', { class: 'actions' }, h('button', { class: 'button primary', type: 'button', onclick: () => editPerson() }, 'Add team member'))));
 
   const orders = part('Orders', 'Numbering, limits and the steps an order goes through.', {
     fields() {
@@ -860,7 +1027,7 @@ async function showSettings() {
     },
   });
 
-  layout('settings', h('div', { class: 'page-head' }, h('h1', {}, 'Settings')), business, email, wording, codes, testCode, orders, staying, password);
+  layout('settings', h('div', { class: 'page-head' }, h('h1', {}, 'Settings')), business, team, delivery, sap, email, wording, codes, testCode, orders, staying, password);
 }
 
 // ---- Help ----
@@ -924,6 +1091,8 @@ function handleError(error, carryOn = route) {
 async function route() {
   try {
     await refreshAccount();
+    const page = location.hash.slice(1);
+    if (PAGES[page] && !PAGES[page]()) location.replace('#orders');
     await ({ '#totals': showTotals, '#products': showProducts, '#retailers': showRetailers, '#emails': showEmails, '#settings': showSettings, '#help': showHelp }[location.hash] ?? showOrders)();
     settled();
   } catch (error) {

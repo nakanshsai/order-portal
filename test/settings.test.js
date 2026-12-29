@@ -23,7 +23,7 @@ test('a new portal is set up once, and from elsewhere only with the code in the 
   assert.equal((await owner('POST', '/api/admin/setup', { ...details, code }, outside)).status, 201);
   assert.equal((await owner('GET', '/api/admin/me')).status, 200, 'signed in straight away');
   assert.equal((await owner('GET', '/api/config')).body.businessName, 'BrandBridge');
-  assert.deepEqual((await stranger('GET', '/api/admin/setup')).body, { needed: false, businessName: 'BrandBridge' });
+  assert.deepEqual((await stranger('GET', '/api/admin/setup')).body, { needed: false, team: false, businessName: 'BrandBridge' });
   assert.equal((await stranger('POST', '/api/admin/setup', { ...details, code }, outside)).status, 409, 'only once');
 });
 

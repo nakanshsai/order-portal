@@ -15,6 +15,7 @@ export const GROUPS = {
   FORM: 'Filling in forms',
   PROD: 'Products',
   SHOP: 'Retailers',
+  TEAM: 'Team logins',
   IMP: 'Importing lists',
   SET: 'Settings',
   MAIL: 'Emails',
@@ -55,6 +56,8 @@ export const ERRORS = {
   'SIGN-10': [403, 'The setup code is wrong.', 'Copy the newest one from the server’s log.'],
   'SIGN-11': [0, 'The two new passwords are different.', 'Type the same one twice.'],
   'SIGN-12': [0, 'The browser isn’t keeping people signed in.', 'Allow cookies for the portal in the browser’s settings, or use another browser.'],
+  'SIGN-13': [401, 'A team member’s username or password doesn’t match.', 'Check them. The main admin can set a new password under Settings, Team.'],
+  'SIGN-14': [403, 'This login isn’t allowed to do that.', 'Ask the main admin, who can change what each person does under Settings, Team.'],
 
   'CODE-01': [400, 'Codes aren’t being sent yet.', 'Sign in with a password. An admin can turn on sending under Settings.'],
   'CODE-02': [400, 'Codes only go to phones at the moment.', 'Enter a phone number.'],
@@ -77,6 +80,10 @@ export const ERRORS = {
   'ORD-08': [404, 'That order doesn’t exist.', 'Reload the page.'],
   'ORD-09': [400, 'That order step doesn’t exist any more.', 'Reload the page to see the current steps.'],
   'ORD-10': [409, 'Someone else changed the order’s status first.', 'The newest status is shown. Change it again if needed.'],
+  'ORD-11': [409, 'The delivery day changed while the slip was open.', 'Check the new delivery day on the slip, then place the order again.'],
+  'ORD-12': [409, 'Ordering has closed for today.', 'Order tomorrow, or ask the sales team to place it. The cut-off is under Settings, Delivery and cut-off.'],
+  'ORD-13': [400, 'That delivery day can’t be chosen.', 'Choose one of the delivery days set under Settings, Delivery and cut-off.'],
+  'ORD-14': [400, 'There are no orders to put in the SAP file.', 'Check the delivery day and plant. Orders already downloaded need “Include orders already downloaded”.'],
 
   'FORM-01': [400, 'A box that’s needed is empty.', 'Fill it in.'],
   'FORM-02': [400, 'The text is too long.', 'Shorten it to the length shown.'],
@@ -100,6 +107,11 @@ export const ERRORS = {
   'SHOP-05': [400, 'The retailer’s password is too short.', 'Use at least 6 characters.'],
   'SHOP-06': [400, 'The retailer would have no way to sign in.', 'Add a password, or an email or phone that codes can be sent to.'],
   'SHOP-07': [409, 'Someone else changed the retailer while they were open.', 'Close the window and open it again to see their changes.'],
+  'SHOP-08': [400, 'The plant code isn’t in the list of plants.', 'Check the code, or add the plant under Settings, SAP file.'],
+
+  'TEAM-01': [409, 'Another team member already has that username.', 'Choose a different username.'],
+  'TEAM-02': [404, 'That team member doesn’t exist any more.', 'Reload the page.'],
+  'TEAM-03': [400, 'The team member’s password is too short.', 'Use at least 8 characters.'],
 
   'IMP-01': [400, 'There’s nothing to import.', 'Paste the list, or choose a CSV file.'],
   'IMP-02': [400, 'The heading row wasn’t found.', 'Include the headings as the first row.'],
@@ -123,6 +135,9 @@ export const ERRORS = {
   'SET-07': [400, 'The next order number has already been used.', 'Choose a higher number.'],
   'SET-08': [400, 'Something needed for sending email is missing.', 'Add what the message names, or set sending to off.'],
   'SET-09': [400, 'Something needed for sending SMS is missing.', 'Add what the message names, or set SMS codes to off.'],
+  'SET-10': [400, 'The time can’t be read.', 'Write it like 11:00 or 16:30.'],
+  'SET-11': [400, 'No delivery days are ticked.', 'Tick at least one.'],
+  'SET-12': [400, 'A plant is listed twice.', 'Remove the extra line.'],
 
   'MAIL-01': [400, 'The retailer was deleted, so there’s no address.', 'Read their details on the order itself.'],
   'MAIL-02': [400, 'The retailer has no email address.', 'Add one under Retailers, Edit.'],

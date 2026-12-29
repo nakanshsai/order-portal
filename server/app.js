@@ -7,32 +7,53 @@ import { createAuth, failureLimiter, hashPassword } from './auth.js';
 import { createCodes, phoneDigits } from './codes.js';
 import { parseTable, toCsv } from './csv.js';
 import { isUniqueError } from './db.js';
+import { addDays, clock, isDate, isDeliveryDay, nextDelivery, sayDate, sayTime, shopDelivery } from './delivery.js';
 import { emailAddress, HttpError, id, price, text } from './http.js';
 import { offlineWorker } from './offline.js';
 import { errorPage } from './page.js';
 import { createProblems } from './problems.js';
+import { sapFile, sapOrders } from './sap.js';
+import { timeOfDay } from './settings.js';
 
 const PUBLIC = fileURLToPath(new URL('../public/', import.meta.url));
 const PAGE = 100;
+const FURTHEST = 60; // How many days ahead the team can choose a delivery day.
+
+/**
+ * What each kind of team login can do in the admin area. The main admin can do everything, and
+ * anything not listed here is only for them, such as settings, deleting, and the team itself.
+ */
+const EVERYONE = ['sales', 'warehouse'];
+const SALES = ['sales'];
+const ALLOWED = [
+  ['GET', /^\/(me|orders|orders\.csv|totals|retailers|sap)$/, EVERYONE],
+  ['POST', /^\/sap$/, EVERYONE],
+  ['PATCH', /^\/orders\/\d+$/, EVERYONE],
+  ['POST', /^\/orders\/\d+\/email$/, SALES],
+  ['POST', /^\/order-for$/, SALES],
+  ['GET', /^\/(products|products\.csv|retailers\.csv)$/, SALES],
+  ['POST', /^\/(products|retailers)(\/import)?$/, SALES],
+  ['POST', /^\/products\/bulk$/, SALES],
+  ['PUT', /^\/(products|retailers)\/\d+$/, SALES],
+];
+const isAllowed = ({ role }, method, path) => role === 'admin'
+  || ALLOWED.some(([verb, address, roles]) => verb === method && address.test(path) && roles.includes(role));
+
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
-export function createApp({ db, mailer, settings, makeSms, log = console }) {
+/** `now` gives the time, so tests can choose it. */
+export function createApp({ db, mailer, settings, makeSms, log = console, now: timeNow = () => new Date() }) {
   const app = express();
   const codes = createCodes({ db, settings, mailer, makeSms, log });
   const auth = createAuth({ db, settings, codes, log });
   const problems = createProblems({ db, log });
   const marks = (list) => list.map(() => '?').join(', ');
 
-  const localDate = (date) => {
-    const parts = new Intl.DateTimeFormat('en-US', { timeZone: settings.values.timeZone, year: 'numeric', month: '2-digit', day: '2-digit' })
-      .formatToParts(date);
-    const part = (type) => parts.find((p) => p.type === type).value;
-    return `${part('year')}-${part('month')}-${part('day')}`;
-  };
+  const localDate = (date) => clock(settings.values.timeZone, date).day;
   const isStatus = (key) => settings.values.statuses.some((status) => status.key === key);
   const statusLabel = (key) => settings.values.statuses.find((status) => status.key === key)?.label ?? key;
   const readDate = (value) => {
-    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    if (!isDate(value)) {
       throw new HttpError('FORM-08', 'Dates must look like 2026-01-31.');
     }
     return value;
@@ -83,8 +104,8 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
     }));
   }
 
-  const forRetailer = ({ id, number, status, note, order_date, created_at, items }) =>
-    ({ id, number, status, note, order_date, created_at, items });
+  const forRetailer = ({ id, number, status, note, order_date, delivery_date, placed_by, created_at, items }) =>
+    ({ id, number, status, note, order_date, delivery_date, placed_by, created_at, items });
 
   // ---- Retailers placing orders ----
 
@@ -108,7 +129,8 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
   const signedIn = ({ retailer, shops }) => (retailer
     ? { retailer: aboutRetailer(retailer) }
     : { shops: shops.map(({ id, name, address, customer_code }) => ({ id, name, address, customer_code })) });
-  const aboutRetailer = ({ id, name, username, customer_code }) => ({ id, name, username, customer_code });
+  // `placed_by` is the team member ordering for this shop, or empty when the shop itself has signed in.
+  const aboutRetailer = ({ id, name, username, customer_code, placed_by = '' }) => ({ id, name, username, customer_code, placed_by });
   const readChoice = (value) => (value === undefined ? undefined : id(value));
 
   api.post('/login/code', async (req, res) => res.json(await codes.request(req.body.contact)));
@@ -132,9 +154,34 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
 
   api.get('/me', auth.requireRetailer, (req, res) => res.json({ retailer: aboutRetailer(req.retailer) }));
 
+  /** When an order placed now is delivered. The team can choose the day, and isn't held to the cut-off. */
+  function deliveryFor(retailer) {
+    if (!retailer.placed_by) return shopDelivery(settings.values, retailer.cutoff, timeNow());
+    const today = localDate(timeNow());
+    const date = nextDelivery(today, settings.values);
+    return { date, from: date, to: addDays(today, FURTHEST), days: settings.values.deliveryDays };
+  }
+
+  /** Checks the delivery day the page showed, so nobody is surprised by a later one. */
+  function chosenDelivery(retailer, asked) {
+    const delivery = deliveryFor(retailer);
+    if (retailer.placed_by) {
+      if (asked === undefined) return delivery.date;
+      if (!isDate(asked) || asked < delivery.from || asked > delivery.to || !isDeliveryDay(asked, settings.values)) {
+        throw new HttpError('ORD-13', `Choose a delivery day from ${sayDate(delivery.from)}, up to ${FURTHEST} days ahead.`, { delivery });
+      }
+      return asked;
+    }
+    if (delivery.closed) throw new HttpError('ORD-12', `Ordering closed at ${sayTime(delivery.cutoff)} today. Your slip is saved. Place it tomorrow, or ask our sales team to place it for you.`, { delivery });
+    if (asked !== undefined && asked !== delivery.date) {
+      throw new HttpError('ORD-11', `${delivery.late ? `It’s past ${sayTime(delivery.cutoff)}, so this` : 'This'} order would now be delivered on ${sayDate(delivery.date)}. If that’s fine, press Place order once more.`, { delivery });
+    }
+    return delivery.date;
+  }
+
   // Says who's signed in too, because an owner may have switched shops in another tab.
   api.get('/products', auth.requireRetailer, async (req, res) => {
-    res.json({ retailer: aboutRetailer(req.retailer), products: await db.all(
+    res.json({ retailer: aboutRetailer(req.retailer), delivery: deliveryFor(req.retailer), products: await db.all(
       `SELECT id, sku, sap_sku, name, brand, category, pack_size, mrp, unit FROM products WHERE active = 1
        ORDER BY category = '', category COLLATE NOCASE, name COLLATE NOCASE`) });
   });
@@ -186,6 +233,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
         { placed: before.number });
     }
 
+    const deliveryDate = chosenDelivery(retailer, req.body.delivery);
     const ids = [...quantities.keys()];
     const products = await db.all(
       `SELECT id, sku, sap_sku, name, brand, pack_size, mrp, unit FROM products WHERE active = 1 AND id IN (${marks(ids)})
@@ -196,16 +244,16 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
         { unavailable: ids.filter((productId) => !found.has(productId)) });
     }
 
-    const now = new Date();
+    const now = timeNow();
     const emails = [['order', ''], ...(retailer.email ? [['copy', retailer.email]] : [])];
     try {
       await db.batch([
         {
           sql: `INSERT INTO orders (number, request_id, retailer_id, retailer_name, retailer_email, retailer_phone, retailer_address,
-                                    customer_code, note, order_date, created_at)
-                VALUES ((SELECT MAX(?, COALESCE(MAX(number), 0) + 1) FROM orders), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                                    customer_code, sold_to, plant, note, order_date, delivery_date, placed_by, created_at)
+                VALUES ((SELECT MAX(?, COALESCE(MAX(number), 0) + 1) FROM orders), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           args: [orderNumberFrom, requestId, retailer.id, retailer.name, retailer.email, retailer.phone, retailer.address,
-            retailer.customer_code, note, localDate(now), now.toISOString()],
+            retailer.customer_code, retailer.sold_to, retailer.plant, note, localDate(now), deliveryDate, retailer.placed_by, now.toISOString()],
         },
         ...products.map((product) => ({
           sql: `INSERT INTO order_items (order_id, product_id, sku, sap_sku, name, brand, pack_size, mrp, unit, qty)
@@ -250,13 +298,20 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
   api.post('/admin/login', async (req, res) => {
     const { password } = req.body;
     if (typeof password !== 'string' || !password) throw new HttpError('FORM-01', 'Password is required.');
-    await auth.signInAdmin(req, res, password);
+    // The main admin has no username. Everyone else on the team has one.
+    const username = text(req.body.username, 'Username', { max: 80 });
+    if (username) await auth.signInStaff(req, res, { username, password: text(password, 'Password', { max: 200 }) });
+    else await auth.signInAdmin(req, res, password);
     res.json({ ok: true });
   });
   api.post('/admin/logout', auth.signOut('admin'));
 
   const admin = express.Router();
   admin.use(auth.requireAdmin);
+  admin.use((req, res, next) => {
+    if (!isAllowed(req.staff, req.method, req.path)) throw new HttpError('SIGN-14', 'Your login isn’t allowed to do that. Ask the main admin.');
+    next();
+  });
   api.use('/admin', admin);
 
   /** `taken` makes the error to report when a code is already used, given the database's own message. */
@@ -343,8 +398,10 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
     const { failed } = await db.get(
       `SELECT COUNT(*) AS failed FROM order_emails e JOIN orders o ON o.id = e.order_id
        WHERE e.kind = 'order' AND e.status = 'failed' AND o.status = 'new'`);
+    const today = localDate(timeNow());
     res.json({
-      emailMode: mailer.kind, failedEmails: failed, failedCodes: await codes.failures(), signIn: codes.ways(), today: localDate(new Date()),
+      user: req.staff, emailMode: mailer.kind, failedEmails: failed, failedCodes: await codes.failures(), signIn: codes.ways(),
+      today, nextDelivery: nextDelivery(today, settings.values), plants: settings.values.plants,
     });
   });
 
@@ -367,6 +424,82 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
     res.json({ ok: true });
   });
 
+  // -- The team --
+
+  const ROLES = ['sales', 'warehouse'];
+  const readPerson = (body) => {
+    if (!ROLES.includes(body.role)) throw new HttpError('FORM-07', 'Choose what this person does.');
+    return { name: text(body.name, 'Name', { max: 60, required: true }), username: readUsername(body.username), role: body.role };
+  };
+  const readTeamPassword = (value) => {
+    const password = text(value, 'Password', { max: 200, required: true });
+    if (password.length < 8) throw new HttpError('TEAM-03', 'Password must be at least 8 characters.');
+    return password;
+  };
+  const personTaken = ({ username }) => () => new HttpError('TEAM-01', `Username ${username} is already used by someone else on the team.`);
+
+  admin.get('/staff', async (req, res) => {
+    res.json({ staff: await db.all('SELECT id, name, username, role, active FROM staff ORDER BY active DESC, name COLLATE NOCASE') });
+  });
+
+  admin.post('/staff', async (req, res) => {
+    const person = readPerson(req.body);
+    const passwordHash = await hashPassword(readTeamPassword(req.body.password));
+    await savingUnique(personTaken(person), () => db.run('INSERT INTO staff (name, username, role, password_hash) VALUES (?, ?, ?, ?)',
+      [person.name, person.username, person.role, passwordHash]));
+    res.status(201).json({ ok: true });
+  });
+
+  admin.put('/staff/:id', async (req, res) => {
+    const staffId = id(req.params.id);
+    const person = readPerson(req.body);
+    const active = req.body.active !== false;
+    const passwordHash = req.body.password ? await hashPassword(readTeamPassword(req.body.password)) : null;
+    const [saved] = await savingUnique(personTaken(person), () => db.batch([
+      {
+        sql: 'UPDATE staff SET name = ?, username = ?, role = ?, active = ?, password_hash = COALESCE(?, password_hash) WHERE id = ?',
+        args: [person.name, person.username, person.role, active ? 1 : 0, passwordHash, staffId],
+      },
+      ...(passwordHash || !active ? [{ sql: 'DELETE FROM sessions WHERE staff_id = ?', args: [staffId] }] : []),
+    ]));
+    if (!saved.rowsAffected) throw new HttpError('TEAM-02', 'That team member doesn’t exist any more.');
+    res.json({ ok: true });
+  });
+
+  // Opens the order page as a shop, for whoever is signed in here.
+  admin.post('/order-for', async (req, res) => {
+    const retailer = await db.get('SELECT id FROM retailers WHERE id = ? AND active = 1', [id(req.body.retailer)]);
+    if (!retailer) throw new HttpError('SHOP-03', 'That retailer is blocked or doesn’t exist any more.');
+    await auth.orderFor(req, res, retailer.id);
+    res.json({ ok: true });
+  });
+
+  // -- SAP --
+
+  const sapChoice = (from) => ({ date: readDate(from.date), plant: text(from.plant, 'Plant', { max: 10 }), again: [true, 'true'].includes(from.again) });
+
+  // What the file would hold, and which orders SAP would refuse.
+  admin.get('/sap', async (req, res) => {
+    const { ready, incomplete, already } = await sapOrders(db, settings.values, sapChoice(req.query));
+    res.json({ orders: ready.length, lines: ready.reduce((sum, order) => sum + order.lines.length, 0), incomplete, already });
+  });
+
+  // Makes the file, and notes which orders are in it, so none is entered in SAP twice.
+  admin.post('/sap', async (req, res) => {
+    const choice = sapChoice(req.body);
+    const { ready } = await sapOrders(db, settings.values, choice);
+    const stamp = `${new Date().toISOString()} ${randomUUID()}`;
+    // Two people downloading at the same moment each get different orders.
+    if (ready.length) {
+      await db.run(`UPDATE orders SET sap_at = ? WHERE id IN (${marks(ready)}) ${choice.again ? '' : `AND sap_at = ''`}`, [stamp, ...ready.map((order) => order.id)]);
+    }
+    const mine = new Set((await db.all('SELECT id FROM orders WHERE sap_at = ?', [stamp])).map((order) => order.id));
+    const orders = ready.filter((order) => mine.has(order.id));
+    if (!orders.length) throw new HttpError('ORD-14', 'There are no new orders to put in the file.');
+    res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').attachment(`sap-orders-${choice.date}.xlsx`)
+      .send(sapFile(orders, settings.values));
+  });
+
   // -- Orders --
 
   function orderFilter(query) {
@@ -374,6 +507,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
     const args = [];
     if (query.from) { where.push('order_date >= ?'); args.push(readDate(query.from)); }
     if (query.to) { where.push('order_date <= ?'); args.push(readDate(query.to)); }
+    if (query.delivery) { where.push('delivery_date = ?'); args.push(readDate(query.delivery)); }
     if (query.retailer) { where.push('retailer_id = ?'); args.push(id(query.retailer)); }
     if (query.status) {
       if (!isStatus(query.status)) throw new HttpError('ORD-09', 'That order step doesn’t exist any more. Reload the page.');
@@ -398,16 +532,16 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
     const { where, args } = orderFilter(req.query);
     const rows = await db.all(
       // An order placed before its SAP codes were known shows the ones added since.
-      `SELECT o.number, o.order_date, o.retailer_name, o.status, o.note, i.sku, i.name, i.brand, i.pack_size, i.mrp, i.unit, i.qty,
+      `SELECT o.number, o.order_date, o.delivery_date, o.placed_by, COALESCE(NULLIF(o.plant, ''), r.plant, '') AS plant, o.retailer_name, o.status, o.note, i.sku, i.name, i.brand, i.pack_size, i.mrp, i.unit, i.qty,
               COALESCE(NULLIF(i.sap_sku, ''), p.sap_sku, '') AS sap_sku,
               COALESCE(NULLIF(o.customer_code, ''), r.customer_code, '') AS customer_code
        FROM (SELECT * FROM orders WHERE ${where.join(' AND ')}) o JOIN order_items i ON i.order_id = o.id
        LEFT JOIN products p ON p.id = i.product_id LEFT JOIN retailers r ON r.id = o.retailer_id
        ORDER BY o.id, i.id`, args);
     sendCsv(res, 'orders.csv', [
-      ['Order', 'Date', 'Customer code', 'Retailer', 'Status', 'SAP SKU ID', 'SKU', 'Product', 'Brand', 'Pack size', 'MRP', 'Quantity', 'Unit', 'Note'],
+      ['Order', 'Date', 'Customer code', 'Retailer', 'Status', 'SAP SKU ID', 'SKU', 'Product', 'Brand', 'Pack size', 'MRP', 'Quantity', 'Unit', 'Note', 'Delivery date', 'Plant', 'Placed by'],
       ...rows.map((r) => [r.number, r.order_date, r.customer_code, r.retailer_name, statusLabel(r.status), r.sap_sku, r.sku, r.name,
-        r.brand, r.pack_size, r.mrp ?? '', r.qty, r.unit, r.note]),
+        r.brand, r.pack_size, r.mrp ?? '', r.qty, r.unit, r.note, r.delivery_date, r.plant, r.placed_by]),
     ]);
   });
 
@@ -483,13 +617,14 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
 
   // Everything ordered on one day, added up per product.
   admin.get('/totals', async (req, res) => {
-    const date = req.query.date ? readDate(req.query.date) : localDate(new Date());
+    const date = req.query.date ? readDate(req.query.date) : localDate(timeNow());
+    const day = req.query.by === 'delivery' ? 'delivery_date' : 'order_date';
     const rows = await db.all(
       `SELECT o.id AS order_id, o.retailer_id, o.retailer_name, i.product_id, i.sku, i.name, i.unit, i.qty,
               COALESCE(NULLIF(i.sap_sku, ''), p.sap_sku, '') AS sap_sku,
               COALESCE(p.category, '') AS product_category
        FROM orders o JOIN order_items i ON i.order_id = o.id LEFT JOIN products p ON p.id = i.product_id
-       WHERE o.order_date = ? AND o.status != 'cancelled'
+       WHERE o.${day} = ? AND o.status != 'cancelled'
        ORDER BY product_category = '', product_category COLLATE NOCASE, i.name COLLATE NOCASE, o.id`, [date]);
 
     const products = new Map();
@@ -571,6 +706,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
   // Switches products on or off, or deletes them. Orders keep their own copy of what was ordered.
   admin.post('/products/bulk', async (req, res) => {
     const { action, ids } = req.body;
+    if (action === 'delete' && req.staff.role !== 'admin') throw new HttpError('SIGN-14', 'Only the main admin can delete products. Make them inactive instead.');
     const change = {
       activate: 'UPDATE products SET active = 1 WHERE id = ?',
       deactivate: 'UPDATE products SET active = 0 WHERE id = ?',
@@ -629,7 +765,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
       table: req.body.table,
       headings: {
         name: ['name', 'product', 'product name', 'item', 'item name', 'description', 'material description', 'sku name', 'sku description'],
-        sap_sku: ['sap sku id', 'sap sku', 'sap sku code', 'sap id', 'sap code', 'sap material', 'sap material code', 'material', 'material code', 'material number', 'material no'],
+        sap_sku: ['sap sku id', 'sap sku', 'sap sku code', 'sap id', 'sap code', 'sap material', 'sap material code', 'article', 'article code', 'article number', 'article no', 'sap article', 'sap article code', 'material', 'material code', 'material number', 'material no'],
         sku: ['sku', 'sku code', 'sku id', 'code', 'item code'],
         newSku: ['new sku', 'new sku code', 'new code'],
         brand: ['brand', 'brand name'],
@@ -674,11 +810,26 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
 
   // -- Retailers --
 
-  const readRetailer = (body) => {
-    const username = text(body.username, 'Username', { max: 80, required: true });
+  function readUsername(value) {
+    const username = text(value, 'Username', { max: 80, required: true });
     if (!/^[a-z0-9][a-z0-9._@+-]*$/i.test(username)) {
       throw new HttpError('SHOP-04', 'Username can use letters, numbers and . _ - @ +, with no spaces.');
     }
+    return username;
+  }
+  /** `current` keeps a plant that was fine when it was saved, even if it has left the list since. */
+  function readPlant(value, current) {
+    const plant = text(value, 'Plant code', { max: 10 });
+    const { plants } = settings.values;
+    if (plant && plant !== current && plants.length && !plants.some(({ code }) => code === plant)) {
+      throw new HttpError('SHOP-08', `Plant ${plant} isn’t in the list. Use ${plants.map(({ code }) => code).join(', ')}, or add it under Settings, SAP file.`);
+    }
+    return plant;
+  }
+  const readRetailer = (body, current) => {
+    const username = readUsername(body.username);
+    const customerCode = text(body.customer_code, 'Ship-to party', { max: 40 });
+    const soldTo = text(body.sold_to, 'Sold-to party', { max: 40 });
     const email = text(body.email, 'Email', { max: 200 });
     if (email) emailAddress(email);
     const phone = text(body.phone, 'Phone', { max: 40 });
@@ -690,7 +841,10 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
       email,
       phone,
       name: text(body.name, 'Entity name', { required: true }),
-      customer_code: text(body.customer_code, 'Customer code', { max: 40 }),
+      customer_code: customerCode,
+      sold_to: soldTo === customerCode ? '' : soldTo,
+      plant: readPlant(body.plant, current?.plant),
+      cutoff: timeOfDay(body.cutoff, 'Cut-off time'),
       address: text(body.address, 'Address', { max: 300, multiline: true }),
     };
   };
@@ -699,7 +853,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
     if (password.length < 6) throw new HttpError('SHOP-05', 'Password must be at least 6 characters.');
     return password;
   };
-  const RETAILER_FIELDS = ['name', 'customer_code', 'username', 'email', 'phone', 'address'];
+  const RETAILER_FIELDS = ['name', 'customer_code', 'sold_to', 'plant', 'cutoff', 'username', 'email', 'phone', 'address'];
   const retailerValues = (r) => RETAILER_FIELDS.map((field) => r[field]);
   const insertRetailer = (r, passwordHash) => ({
     sql: `INSERT INTO retailers (${RETAILER_FIELDS.join(', ')}, password_hash, active) VALUES (${marks(RETAILER_FIELDS)}, ?, ?)`,
@@ -730,8 +884,10 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
   }
 
   admin.get('/retailers', async (req, res) => {
+    // The warehouse only needs the names, to filter orders by.
+    if (req.staff.role === 'warehouse') return res.json({ retailers: await db.all('SELECT id, name, customer_code, active FROM retailers ORDER BY active DESC, name COLLATE NOCASE') });
     res.json({ signIn: codes.ways(), retailers: await db.all(
-      `SELECT id, name, customer_code, username, email, phone, address, active, password_hash != '' AS has_password
+      `SELECT id, name, customer_code, sold_to, plant, cutoff, username, email, phone, address, active, password_hash != '' AS has_password
        FROM retailers ORDER BY active DESC, name COLLATE NOCASE`) });
   });
 
@@ -739,8 +895,8 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
   admin.get('/retailers.csv', async (req, res) => {
     const retailers = await db.all('SELECT * FROM retailers ORDER BY name COLLATE NOCASE');
     sendCsv(res, 'retailers.csv', [
-      ['Name', 'Customer code', 'Username', 'Email', 'Phone', 'Address', 'Active'],
-      ...retailers.map((r) => [r.name, r.customer_code, r.username, r.email, r.phone, r.address, r.active ? 'Yes' : 'No']),
+      ['Name', 'Customer code', 'Username', 'Email', 'Phone', 'Address', 'Active', 'Sold-to party', 'Plant code', 'Cut-off time'],
+      ...retailers.map((r) => [r.name, r.customer_code, r.username, r.email, r.phone, r.address, r.active ? 'Yes' : 'No', r.sold_to, r.plant, r.cutoff]),
     ]);
   });
 
@@ -757,11 +913,11 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
 
   admin.put('/retailers/:id', async (req, res) => {
     const retailerId = id(req.params.id);
-    const r = readRetailer(req.body);
-    const active = req.body.active !== false;
-    const passwordHash = req.body.password ? await hashPassword(readPassword(req.body.password)) : null;
     const now = await db.get('SELECT * FROM retailers WHERE id = ?', [retailerId]);
     if (!now) throw new HttpError('SHOP-03', 'That retailer doesn’t exist any more. Someone may have deleted them.');
+    const r = readRetailer({ sold_to: now.sold_to, plant: now.plant, cutoff: now.cutoff, ...req.body }, now);
+    const active = req.body.active !== false;
+    const passwordHash = req.body.password ? await hashPassword(readPassword(req.body.password)) : null;
     checkUnchanged(now, req.body.was, [...RETAILER_FIELDS, 'active'], 'SHOP-07',
       'Someone else changed this retailer while you had them open. Close this and open it again to see their changes.');
     await savingUnique(retailerTaken(r), () => db.batch([
@@ -793,7 +949,11 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
       table: req.body.table,
       headings: {
         name: ['name', 'entity name', 'retailer entity name', 'retailer', 'retailer name', 'shop', 'shop name', 'customer', 'customer name'],
-        customer_code: ['customer code', 'sap customer code', 'sap customer id', 'sap code', 'customer id', 'customer no', 'customer number', 'sold to party', 'code'],
+        customer_code: ['customer code', 'sap customer code', 'sap customer id', 'sap code', 'customer id', 'customer no', 'customer number', 'code'],
+        ship_to: ['ship to party', 'ship to', 'sap ship to party', 'sap ship to', 'ship to code', 'ship to party code'],
+        sold_to: ['sold to party', 'sold to', 'sap sold to party', 'sap sold to', 'sold to code', 'sold to party code'],
+        plant: ['plant', 'plant code', 'sap plant', 'sap plant code', 'spplnoplnt', 'supplying plant'],
+        cutoff: ['cut off', 'cut off time', 'cutoff', 'cutoff time', 'order cut off'],
         username: ['username', 'user name', 'user', 'user id', 'login'],
         password: ['password'],
         email: ['email', 'email address', 'email id', 'e mail', 'mail id'],
@@ -801,14 +961,19 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
         address: ['address'],
         active: ['active', 'access'],
       },
-      required: ['name', 'customer_code', 'username'],
+      required: ['name', 'customer_code', 'username', 'ship_to', 'sold_to'],
       unique: ['username', 'customer_code'],
-      read(cells) {
+      read(row) {
+        // The ship-to party is what tells shops apart. A customer code beside a different one is the sold-to party.
+        const code = row.ship_to || row.customer_code || row.sold_to;
+        const cells = { ...row, customer_code: code, sold_to: row.sold_to || (row.customer_code !== code ? row.customer_code : '') };
+        // Excel drops the zero from 09:30, and adds seconds.
+        cells.cutoff = row.cutoff.replace(/^(\d:\d{2})/, '0$1').replace(/^(\d{2}:\d{2}):00$/, '$1');
         const current = find([cells.username], cells.customer_code, cells.name);
-        const given = Object.fromEntries(['name', 'customer_code', 'email', 'phone', 'address'].filter((name) => cells[name]).map((name) => [name, cells[name]]));
+        const given = Object.fromEntries(['name', 'customer_code', 'sold_to', 'plant', 'cutoff', 'email', 'phone', 'address'].filter((name) => cells[name]).map((name) => [name, cells[name]]));
         const username = cells.username || current?.username || makeUsername(cells, taken);
         return {
-          ...readRetailer({ ...current, ...given, username: current?.username ?? username }),
+          ...readRetailer({ ...current, ...given, username: current?.username ?? username }, current),
           password: cells.password && readPassword(cells.password), active: readYesNo(cells.active), current,
         };
       },
@@ -863,7 +1028,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console }) {
     if (error.status === 404) return new HttpError('SYS-03', 'There’s nothing at this address.');
     if (error.status >= 400 && error.status < 500) return new HttpError('SYS-05', 'The server couldn’t read that. Reload the page and try again.');
     const place = `${req.method} ${req.path}`;
-    const ref = problems.record({ code: 'SYS-01', place, who: req.retailer?.name ?? (req.isAdmin ? 'Admin' : ''), detail: error.stack ?? error });
+    const ref = problems.record({ code: 'SYS-01', place, who: req.retailer?.name ?? (req.staff?.name ?? ''), detail: error.stack ?? error });
     log.error(`SYS-01 ${ref}, ${place}:`, error);
     return new HttpError('SYS-01', 'Something went wrong on the server. Try again in a minute.', { ref });
   }

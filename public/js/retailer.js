@@ -1,5 +1,5 @@
 import { api, ApiError } from './api.js';
-import { busy, field, formatDate, formatTime, groupBy, h, logo, mrp, plural, productCode, setStatuses, signInPage, slipLines, slipTotals, statusBadge, toast, totalQuantity } from './common.js';
+import { busy, field, formatDate, formatDay, formatTime, groupBy, h, logo, mrp, plural, productCodes, sayTime, setStatuses, signInPage, slipLines, slipTotals, statusBadge, toast, totalQuantity } from './common.js';
 import { open, portal, rememberPortal, settled, showProblem, watch } from './screens.js';
 import { createSearch } from './search.js';
 
@@ -12,6 +12,8 @@ let maxQuantity = 0;
 let signIn = { email: false, sms: false, password: true };
 let retailer = null;
 let products = [];
+/** When an order placed now is delivered. For someone from the team, also the days they can choose from. */
+let delivery = {};
 // `requestId` marks one order, so sending it twice counts once. `unsure` is the mark of a try whose answer was lost.
 const emptyDraft = () => ({ quantities: new Map(), note: '', requestId: '', unsure: '' });
 let draft = emptyDraft();
@@ -71,13 +73,14 @@ function newRequestId() {
 
 function header(current) {
   const link = (href, label, key) => h('a', { href, 'aria-current': current === key && 'page' }, label);
-  return h('header', { class: 'top' },
+  const bar = h('header', { class: 'top' },
     h('div', { class: 'top-inner' },
       h('a', { class: 'brand', href: '#order' }, logo(businessName)),
       h('nav', { 'aria-label': 'Main' }, link('#order', 'New order', 'order'), link('#past', 'Past orders', 'past')),
       h('div', { class: 'who' },
         h('span', {}, retailer.name),
-        h('button', { class: 'text-button', type: 'button', onclick: signOut }, 'Sign out'))));
+        h('button', { class: 'text-button', type: 'button', onclick: signOut }, retailer.placed_by ? 'Back to admin' : 'Sign out'))));
+  return retailer.placed_by ? [bar, h('p', { class: 'ordering-for' }, h('span', {}, 'Ordering for ', h('b', {}, retailer.name), `, as ${retailer.placed_by}`))] : [bar];
 }
 
 /** A page's title, with the shop's name as it is in the customer master. */
@@ -87,6 +90,7 @@ const pageTitle = (title) => h('div', { class: 'page-title' }, h('h1', {}, title
 async function signOut(event) {
   await busy(event.currentTarget, async () => {
     await api('/logout', { method: 'POST' });
+    if (retailer.placed_by) { location.href = '/admin'; return; }
     showSignIn();
   });
 }
@@ -211,10 +215,9 @@ async function loadConfig() {
 /** The products that can be ordered now. Notices if another shop has signed in on this browser meanwhile. */
 async function loadProducts() {
   const [answer] = await Promise.all([api('/products'), loadConfig()]);
-  if (answer.retailer.id !== retailer.id) {
-    ({ retailer } = answer);
-    loadDraft();
-  }
+  const changed = answer.retailer.id !== retailer.id;
+  ({ retailer, delivery } = answer);
+  if (changed) loadDraft();
   return answer.products;
 }
 
@@ -222,6 +225,33 @@ async function showOrder() {
   products = await loadProducts();
   const available = new Set(products.map((p) => p.id));
   for (const id of draft.quantities.keys()) if (!available.has(id)) draft.quantities.delete(id);
+
+  const byTeam = Boolean(retailer.placed_by);
+  const deliveryNote = h('p', { class: 'notice delivery', role: 'status' });
+  const deliveryLine = h('p', { class: 'slip-delivery' });
+  const dayBox = h('input', { id: 'delivery-day', type: 'date', required: true, onchange: () => drawDelivery() });
+  const chosenDay = () => (byTeam ? dayBox.value : delivery.date);
+
+  /** Says when this order will be delivered, on the page and on the slip. */
+  function drawDelivery() {
+    const { date, cutoff, late, closed } = delivery;
+    deliveryNote.classList.toggle('warning', Boolean(late));
+    deliveryNote.classList.toggle('info', !late);
+    if (byTeam) {
+      dayBox.min = delivery.from;
+      dayBox.max = delivery.to;
+      dayBox.value ||= date;
+      const day = dayBox.value;
+      const off = !delivery.days.includes(new Date(`${day}T00:00:00Z`).getUTCDay());
+      deliveryNote.replaceChildren('For delivery on ', h('b', {}, formatDay(day)), off ? '. There are no deliveries that day, so choose another on the slip.' : '. The cut-off doesn’t apply to you. You can change the day on the slip.');
+      return;
+    }
+    const time = cutoff && sayTime(cutoff);
+    deliveryNote.replaceChildren(...(closed ? [`Ordering closed at ${time} today. You can fill in your slip now and place it tomorrow. For an urgent order, contact our sales team.`]
+      : late ? [`It’s past ${time}, so orders placed now are delivered on `, h('b', {}, formatDay(date)), '. For anything sooner, contact our sales team.']
+        : [cutoff ? `Order before ${time} for delivery on ` : 'For delivery on ', h('b', {}, formatDay(date)), '.']));
+    deliveryLine.replaceChildren(closed ? `Ordering closed at ${time}` : 'Delivery on ', closed ? '' : h('b', {}, formatDay(date)));
+  }
 
   const inputs = new Map();
   const slip = h('aside', { class: 'slip-panel', 'aria-label': 'Order slip' });
@@ -264,7 +294,7 @@ async function showOrder() {
     const row = h('li', { class: `product${qty ? ' chosen' : ''}` },
       h('div', { class: 'product-text' },
         h('span', { class: 'product-name' }, product.name),
-        h('span', { class: 'product-meta' }, h('span', { class: 'code' }, productCode(product)),
+        h('span', { class: 'product-meta' }, productCodes(product).map((code) => h('span', { class: 'code' }, code)),
           [!product.name.toLowerCase().includes(product.brand.toLowerCase()) && product.brand, product.pack_size, mrp(product), product.unit]
             .map((fact) => fact && h('span', {}, fact)))),
       h('div', { class: 'stepper' },
@@ -338,7 +368,7 @@ async function showOrder() {
     const items = [...draft.quantities].map(([productId, qty]) => ({ productId, qty }));
     try {
       const { order, copyTo } = await api('/orders', { method: 'POST', repeat: true, body: {
-        requestId: draft.requestId, shop: retailer.id, note: draft.note, items,
+        requestId: draft.requestId, shop: retailer.id, note: draft.note, items, delivery: chosenDay(),
         earlier: draft.unsure && draft.unsure !== draft.requestId ? draft.unsure : undefined,
       } });
       draft = emptyDraft();
@@ -354,6 +384,10 @@ async function showOrder() {
         draft.unsure = draft.requestId;
         storeDraft();
         throw new ApiError(problem.code, `We couldn’t confirm your order. ${problem.status ? 'Wait a minute, then press Place order once more.' : 'Press Place order once more when your connection is better.'} It won’t be counted twice.`, { status: problem.status, body: problem.body });
+      }
+      if (problem.body?.delivery) { // The cut-off passed, or the day changed, while the slip was open.
+        ({ delivery } = problem.body);
+        drawDelivery();
       }
       if (problem.code === 'ORD-07') {
         draft.unsure = '';
@@ -382,6 +416,7 @@ async function showOrder() {
       h('div', { class: 'slip-head' },
         h('h2', { tabindex: -1 }, 'Order placed'), h('p', { class: 'serial' }, String(order.number))),
       h('p', { class: 'slip-meta' }, `${retailer.name}, ${formatDate(order.created_at)}, ${formatTime(order.created_at)}`),
+      order.delivery_date && h('p', { class: 'slip-delivery' }, 'Delivery on ', h('b', {}, formatDay(order.delivery_date))),
       slipLines(order.items), slipTotals(order.items),
       order.note && h('p', { class: 'slip-note' }, order.note),
       copyTo && h('p', {}, `We’ll email a copy to ${copyTo}.`),
@@ -393,15 +428,17 @@ async function showOrder() {
   const form = h('div', { class: 'slip' },
     h('div', { class: 'slip-head' }, h('h2', { tabindex: -1 }, 'Order slip'), back()),
     h('p', { class: 'slip-meta' }, `${retailer.name}, ${formatDate(new Date())}`),
+    byTeam ? field('Delivery day', dayBox) : deliveryLine,
     lines, total,
     field('Note for this order (optional)', note), error, place);
   slip.append(form);
 
   document.body.classList.remove('slip-open');
-  root.replaceChildren(header('order'),
+  drawDelivery();
+  root.replaceChildren(...header('order'),
     h('main', { class: 'order-page' },
       h('div', { class: 'catalogue' },
-        pageTitle('New order'),
+        pageTitle('New order'), deliveryNote,
         products.length ? [finder, groups] : h('p', { class: 'empty' }, 'No products are listed yet. Contact your supplier to have them added.')),
       slip),
     products.length ? bar : '');
@@ -494,7 +531,7 @@ function productFinder(list, { show, pick }) {
     const narrower = choosers.flatMap(({ select, find }) => (select.value || !select.closest('.field') ? [] : find(box.value).slice(0, 2)));
     options.replaceChildren(
       ...narrower.map(({ name, about, select }) => option(name, about, () => { select.value = name; box.value = ''; apply(); })),
-      ...fits(box.value).slice(0, 6).map((p) => option(p.name, [productCode(p), p.pack_size, mrp(p)].filter(Boolean).join(', '), () => pick(p))));
+      ...fits(box.value).slice(0, 6).map((p) => option(p.name, [...productCodes(p), p.pack_size, mrp(p)].filter(Boolean).join(', '), () => pick(p))));
     [...options.children].forEach((item, index) => { item.id = `suggestion-${index}`; });
     options.hidden = !options.children.length;
     box.setAttribute('aria-expanded', String(!options.hidden));
@@ -525,7 +562,7 @@ async function showPast() {
     location.hash = '#order';
   }
 
-  root.replaceChildren(header('past'), h('main', { class: 'page' },
+  root.replaceChildren(...header('past'), h('main', { class: 'page' },
     pageTitle('Past orders'),
     orders.length
       ? h('div', { class: 'past-list' }, orders.map((order, index) =>
@@ -534,6 +571,7 @@ async function showPast() {
             h('span', { class: 'serial' }, String(order.number)),
             h('span', { class: 'past-when' }, `${formatDate(order.created_at)}, ${formatTime(order.created_at)}`),
             statusBadge(order.status)),
+          (order.delivery_date || order.placed_by) && h('p', { class: 'slip-delivery' }, [order.delivery_date && `Delivery on ${formatDay(order.delivery_date)}`, order.placed_by && `placed by ${order.placed_by}`].filter(Boolean).join(', ')),
           slipLines(order.items), slipTotals(order.items),
           order.note && h('p', { class: 'slip-note' }, order.note),
           h('button', { class: 'button', type: 'button', onclick: () => orderAgain(order) }, 'Order again'))))

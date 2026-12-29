@@ -62,7 +62,7 @@ test('retailers can be downloaded, blocked by import and deleted', async (t) => 
   const { admin, order, retailer } = await startWithRetailer(t);
   await order({ CAKE: 2 });
   const file = (await admin('GET', '/api/admin/retailers.csv')).body;
-  assert.match(file, /Name,Customer code,Username,Email,Phone,Address,Active\r\nSharma Stores,,sharma,asha@sharma\.test,98200 00000,,Yes/);
+  assert.match(file, /Name,Customer code,Username,Email,Phone,Address,Active,Sold-to party,Plant code,Cut-off time\r\nSharma Stores,,sharma,asha@sharma\.test,98200 00000,,Yes/);
   const same = await admin('POST', '/api/admin/retailers/import', { table: file });
   assert.deepEqual(same.body, { count: 1, added: 0, credentials: [] });
   assert.equal((await retailer('GET', '/api/me')).status, 200);

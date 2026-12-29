@@ -15,7 +15,7 @@ export const quiet = { error() {}, warn() {}, log() {} };
  * Starts the real app on a free port with its own empty database. `realEmail` sends as the settings
  * say. Setting `fault.error` in the result makes the database fail with it, for `fault.times` tries.
  */
-export async function startApp(t, { transport, makeSms, realEmail = false, setUp = true, log = quiet } = {}) {
+export async function startApp(t, { transport, makeSms, realEmail = false, setUp = true, log = quiet, now } = {}) {
   const sent = [];
   transport ??= { kind: 'smtp', to: ['owner@example.test'], send: async (message) => { sent.push(message); } };
   const fault = { error: null, times: Infinity }; // `on` limits it to 'execute' or 'batch', and `after` lets the work happen first.
@@ -33,7 +33,7 @@ export async function startApp(t, { transport, makeSms, realEmail = false, setUp
   } });
   const settings = await openSettings(db);
   const mailer = createMailer({ db, settings, makeTransport: realEmail ? createTransport : () => transport, log });
-  const app = createApp({ db, mailer, settings, makeSms, log });
+  const app = createApp({ db, mailer, settings, makeSms, log, now });
   const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
   t.after(() => { server.closeAllConnections(); server.close(); db.close(); });
   const base = `http://127.0.0.1:${server.address().port}`;

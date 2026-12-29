@@ -46,7 +46,8 @@ Done when: you have the URL and the token.
 | --- | --- | --- |
 | `products` | Your SKUs, with SAP SKU ID, brand, category, pack size and MRP | Products, by adding or importing |
 | `retailers` | Each shop's entity name, customer code, email, phone, username and scrambled password | Retailers, by adding or importing |
-| `orders` | One row per order: number, shop, date, status, note | Orders placed by retailers |
+| `staff` | The team's names, usernames, what they can do, and scrambled passwords | Settings, Team |
+| `orders` | One row per order: number, shop, date, delivery day, status, note | Orders placed by retailers |
 | `order_items` | The SKUs and quantities in each order | Orders placed by retailers |
 | `order_emails` | Each order's emails and whether they were sent | The portal |
 | `settings` | Everything on the Settings page, and your scrambled admin password | Settings |
