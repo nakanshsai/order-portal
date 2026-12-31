@@ -15,7 +15,7 @@ import { createProblems } from './problems.js';
 import { claimForSap, isSplit, sapFile, sapOrders } from './sap.js';
 import { timeOfDay } from './settings.js';
 import { createUploads, SOURCES } from './uploads.js';
-import { toXlsx } from './xlsx.js';
+import { chainTemplate, storeTemplate } from './templates.js';
 
 const PUBLIC = fileURLToPath(new URL('../public/', import.meta.url));
 const PAGE = 100;
@@ -528,18 +528,19 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
 
   // -- Uploading SFA, chain outlet and franchise orders --
 
-  const TEMPLATES = {
-    chain: () => [['PO number', 'PO date', 'PO expiry date', 'SO name', 'Store code', 'Store name', 'SKU code', 'Product', 'Quantity']],
-    store: async () => [['SKU code', 'Product', 'Pack size', 'Quantity'], ...(await db.all(
-      `SELECT sku, sap_sku, name, pack_size FROM products WHERE active = 1 ORDER BY category = '', category COLLATE NOCASE, name COLLATE NOCASE`))
-      .map((p) => [p.sap_sku || p.sku, p.name, p.pack_size, ''])],
-  };
+  const TEMPLATES = { chain: ['chain-orders.xlsx', chainTemplate], store: ['store-order.xlsx', storeTemplate] };
 
   admin.get('/uploads', async (req, res) => res.json({ uploads: await uploads.recent() }));
 
   admin.get('/uploads/template', async (req, res) => {
     if (!Object.hasOwn(TEMPLATES, req.query.source ?? '')) throw new HttpError('FORM-07', 'Choose what kind of orders these are.');
-    sendXlsx(res, `${req.query.source === 'chain' ? 'chain-orders' : 'store-order'}.xlsx`, toXlsx(await TEMPLATES[req.query.source](), 'Orders'));
+    const [name, make] = TEMPLATES[req.query.source];
+    const [stores, sos, products] = await Promise.all([
+      db.all(`SELECT customer_code, name, so_name FROM retailers WHERE active = 1 AND type = 'chain' ORDER BY name COLLATE NOCASE`),
+      db.all(`SELECT DISTINCT so_name FROM retailers WHERE so_name != '' ORDER BY so_name COLLATE NOCASE`),
+      db.all(`SELECT sku, sap_sku, name, category, pack_size, mrp, unit FROM products WHERE active = 1 ORDER BY category = '', category COLLATE NOCASE, name COLLATE NOCASE`),
+    ]);
+    sendXlsx(res, name, make({ stores, sos: sos.map((row) => row.so_name), products, maxQuantity: settings.values.maxQuantity }));
   });
 
   // The file is sent as it is. Without `save` this only says what's in it, and nothing is kept.

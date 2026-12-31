@@ -116,7 +116,7 @@ test('SFA orders are checked, saved once, and carry their SO and order number', 
   assert.equal(status, 200, JSON.stringify(body));
   assert.deepEqual([body.ready, body.cancelled, body.delivery, body.orders.map((o) => o.state)], [1, 1, '2026-06-06', ['ready', 'problem']]);
   assert.match(body.orders[1].problems[0], /S-0009, New Shop isn’t under Retailers/);
-  assert.deepEqual([body.newStores, body.newProducts], [[{ code: 'S-0009', name: 'New Shop', so: 'Kumar' }], []]);
+  assert.deepEqual([body.newStores, body.newProducts], [[{ code: 'S-0009', name: 'New Shop', so: 'Kumar', address: '' }], []]);
   assert.equal((await orders()).length, 0, 'checking saves nothing');
 
   const saved = await save({ source: 'sfa' }, file);
@@ -134,12 +134,15 @@ test('SFA orders are checked, saved once, and carry their SO and order number', 
   await admin('POST', '/api/admin/retailers/import', { table: 'Name,SFA store code,Store type\nNew Shop,S-0009,SFA' });
   assert.equal((await save({ source: 'sfa' }, file)).body.count, 1);
 
-  // A code or name that doesn't fit is never guessed at. 7001 is a store's SAP code, not its SFA one.
-  const odd = [SFA[0], SFA[1].with(0, 'SF-1').with(3, '7001').with(4, 'Other'), SFA[1].with(0, 'SF-2').with(3, 'S-7'), SFA[1].with(0, 'SF-3').with(3, 'S-8').with(4, 'sharma  stores')];
+  // A code or name that doesn't fit is never guessed at.
+  const odd = [SFA[0], SFA[1].with(0, 'SF-1').with(3, '7999').with(4, 'Other'), SFA[1].with(0, 'SF-2').with(3, 'S-7'), SFA[1].with(0, 'SF-3').with(3, 'S-8').with(4, 'sharma  stores')];
   const guesses = (await send({ source: 'sfa' }, toXlsx(odd))).body.orders;
-  assert.match(guesses[0].problems[0], /7001, Other isn’t under Retailers/);
+  assert.match(guesses[0].problems[0], /7999, Other isn’t under Retailers/);
   assert.match(guesses[1].problems[0], /Lakshmi Stores has the code S-0001 here, but S-7 in the file/);
-  assert.deepEqual([guesses[2].state, guesses[2].store, guesses[2].notes], ['ready', 'Sharma Stores', ['Matched by name, because S-8 isn’t on any store.']]);
+  assert.match(guesses[2].problems[0], /sharma stores has the code 5001 here, but S-8 in the file/);
+  await admin('POST', '/api/admin/retailers/import', { table: 'Name,Store type\nNo Code Shop,SFA' });
+  const [byName] = (await send({ source: 'sfa' }, toXlsx([SFA[0], SFA[1].with(0, 'SF-4').with(3, 'S-10').with(4, 'no code  shop')]))).body.orders;
+  assert.deepEqual([byName.state, byName.store, byName.notes], ['ready', 'No Code Shop', ['Matched by name, because S-10 isn’t on any store.']]);
 
   // Cancelled in SFA after it was uploaded: said, but not done behind anyone's back.
   const later = SFA.map((row) => (row[0] === 'SF-101' ? row.with(2, 'Cancelled') : row));
@@ -152,6 +155,72 @@ test('SFA orders are checked, saved once, and carry their SO and order number', 
   assert.equal((await save({ source: 'sfa' }, file)).body.count, 1);
   assert.equal((await orders('source=sfa')).length, 3);
   assert.equal((await orders('source=chain')).length, 0);
+});
+
+/** The columns of the real report from the SFA app that matter here, among some that don't. The rows are invented. */
+const REPORT = [
+  ['Order No', 'User Position Name', 'ESM Erp Id', 'User', 'Distributor', 'Outlet Erp Id', 'Outlet Name', 'Owners Name', 'Address', 'Order Date', 'Order Type', 'PrimaryCategory', 'SecondaryCategory', 'Product', 'Product ErpId',
+    'Qty ( SuperUnit )', 'SuperUnit', 'Qty ( StdUnit )', 'StdUnit', 'Gross Qty', 'Qty ( Unit )', 'Unit', 'Product MRP', 'Price', 'MRP', 'Delivery Status', 'No Sales Reason'],
+  ...[
+    [91001, 'Kumar', '7001', 'Lakshmi Traders', 'Bakery', 'Cakes', 'Cake 200', '70001', 1, 12, ''],
+    [91001, 'Kumar', '7001', 'Lakshmi Traders', 'Dairy', 'Milk', 'Milk 1L', '0400', 0, 0, ''],
+    [91002, 'Divya', '7009', 'Corner Shop', 'Snacks', 'Extruded Snacks', 'Puffs', '70009', 6, 6, ''],
+    [91003, 'Divya', '5001', 'Sharma', 'Dairy', 'Milk', 'Milk 1L', '0400', 0, 0, 'Last Stock Present'],
+    [91004, 'Divya', '7001', 'Lakshmi Traders', '', '', '', '', '', '', 'Shop Closed'],
+  ].map(([number, user, code, store, primary, mc, product, sku, boxes, pieces, reason]) => [number, 'POS-1', 'E1', user, 'Depot', code, store, 'Owner', '1 Main Road', { day: '2026-06-04' }, 'Secondary Sale', primary, mc, product, sku,
+    boxes, 'Box', pieces, 'Pcs', pieces, pieces, 'Pcs', 50, 40, '50', 'Not Validated', reason]),
+];
+
+test('the SFA app’s own report is read as it downloads', async (t) => {
+  const { send, save, orders, admin } = await startUploads(t);
+  const { status, body } = await send({ source: 'sfa' }, toXlsx(REPORT));
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.deepEqual(body.orders.map((o) => [o.reference, o.state, o.store, o.so, o.order_date, o.qty]),
+    [['91001', 'ready', 'Lakshmi Stores', 'Kumar', '2026-06-04', 12], ['91002', 'problem', 'Corner Shop', 'Divya', '2026-06-04', 0]], 'found by its SAP number, in pieces and not boxes');
+  assert.equal(body.empty, 2, 'visits without an order');
+  assert.deepEqual(body.newStores, [{ code: '7009', name: 'Corner Shop', so: 'Divya', address: '1 Main Road' }]);
+  assert.deepEqual(body.newProducts, [{ code: '70009', name: 'Puffs', mc: 'Extruded Snacks', mrp: '50' }]);
+  assert.equal((await save({ source: 'sfa' }, toXlsx(REPORT))).body.count, 1);
+  assert.deepEqual((await orders()).map((o) => [o.reference, o.so, o.customer_code, o.items.length]), [['91001', 'Kumar', '7001', 1]]);
+
+  // A store's own SFA code counts before another store's SAP number.
+  await admin('POST', '/api/admin/retailers/import', { table: 'Ship to party,Name,Store type,SFA store code\n8001,Other Shop,SFA,7001' });
+  assert.equal((await send({ source: 'sfa' }, toXlsx(REPORT))).body.orders[0].store, 'Other Shop');
+
+  // Small changes to the headings are fine. A column that's gone is named, so an order is never saved without it.
+  const heading = (from, to) => toXlsx([REPORT[0].with(REPORT[0].indexOf(from), to), ...REPORT.slice(1)]);
+  assert.equal((await send({ source: 'sfa' }, heading('Outlet Erp Id', 'OutletERPID'))).status, 200);
+  for (const [from, said] of [['Order No', /order number \(Order No\)/], ['User', /SO name \(User\)/], ['Outlet Erp Id', /Outlet Erp Id/], ['Product ErpId', /Product ErpId/], ['Qty ( Unit )', /Qty \( Unit \)/]]) {
+    const refused = (await send({ source: 'sfa' }, heading(from, 'Something else'))).body;
+    assert.equal(refused.code, 'UPL-03', from);
+    assert.match(refused.error, said);
+  }
+});
+
+test('the chain format sheet lists what’s in the portal, and comes back in as orders', async (t) => {
+  const { send, admin, base } = await startUploads(t);
+  const login = await fetch(`${base}/api/admin/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: 'test-admin-password' }) });
+  const Cookie = login.headers.getSetCookie().map((line) => line.split(';')[0]).join('; ');
+  const get = async (source) => Buffer.from(await (await fetch(`${base}/api/admin/uploads/template?source=${source}`, { headers: { Cookie } })).arrayBuffer());
+  const book = await get('chain');
+  const sheets = readXlsx(book);
+  const filled = (sheet) => sheet.rows.map((row) => row.cells.filter(Boolean));
+  assert.deepEqual(sheets.map((sheet) => sheet.name), ['Orders', 'How to fill', 'Stores', 'Products']);
+  assert.deepEqual(filled(sheets[0]), [['PO number', 'PO date', 'PO expiry date', 'SO name', 'Store code', 'Store name', 'SKU code', 'Product', 'Quantity', 'Remarks']]);
+  assert.deepEqual(filled(sheets[2]).slice(1), [['6001', 'Big Mart Anna Nagar', 'Meena', 'Meena'], ['Ravi']], 'chain outlets only, and every SO');
+  assert.deepEqual(filled(sheets[3]).slice(1).map((row) => row.slice(0, 3)), [['70002', 'Biscuit', 'Bakery'], ['70001', 'Cake', 'Bakery'], ['0400', 'Milk', 'Dairy']]);
+
+  // Its example has headings and quantities, but is never taken for an order.
+  assert.equal((await send({ source: 'chain' }, book)).body.code, 'UPL-05');
+  const { toWorkbook } = await import('../server/xlsx.js');
+  const returned = toWorkbook(sheets.map(({ name, rows }) => ({
+    name, columns: Array(10).fill({ width: 10 }),
+    rows: name === 'Orders' ? [rows[0].cells, ['PO-1', { day: '2026-06-05', look: 'day' }, { day: '2026-06-20', look: 'day' }, '', '', 'Big Mart Anna Nagar', '', 'Cake', 5, 'Call first']] : rows.map((row) => row.cells.length ? row.cells : ['']),
+  })));
+  const { orders, sheets: read } = (await send({ source: 'chain' }, returned)).body;
+  assert.deepEqual(orders.map((o) => [o.reference, o.state, o.store, o.so, o.order_date, o.po_expiry, o.qty]), [['PO-1', 'ready', 'Big Mart Anna Nagar', 'Meena', '2026-06-05', '2026-06-20', 5]]);
+  assert.deepEqual(read, { read: ['Orders'], skipped: [] });
+  assert.equal(filled(readXlsx(await get('store'))[0])[0][0], 'SKU code');
 });
 
 test('chain outlet orders carry a PO number, PO expiry date and SO name, in the order of the sheet', async (t) => {
@@ -173,7 +242,8 @@ test('chain outlet orders carry a PO number, PO expiry date and SO name, in the 
   assert.deepEqual([body.blank, body.leftOut], [1, ['row 6 of Sheet1']]);
   assert.match(body.orders[1].notes.join(' '), /Cake: listed more than once.*expires on Fri,? 5 Jun 2026, before the delivery day/);
   assert.match(body.orders[2].problems[0], /99999, Mystery isn’t under Products/);
-  assert.deepEqual(body.newProducts, [{ code: '99999', name: 'Mystery' }]);
+  assert.deepEqual(body.newProducts, [{ code: '99999', name: 'Mystery', mc: '', mrp: '' }]);
+  assert.match(body.orders[2].notes.join(' '), /No PO expiry date/);
   assert.match(body.orders[3].problems[0], /quantity 1\.5 in row 11 of Sheet1/);
 
   const saved = (await save({ source: 'chain' }, toXlsx(sheet))).body;

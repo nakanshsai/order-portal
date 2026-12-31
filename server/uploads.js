@@ -6,6 +6,7 @@ import { isDate, sayDate } from './delivery.js';
 import { HttpError, text } from './http.js';
 import { readXlsx } from './read-xlsx.js';
 import { fileByMc } from './sap.js';
+import { GUIDE, LISTS } from './templates.js';
 
 /** What can be uploaded, and what its orders' own number is called. */
 export const SOURCES = {
@@ -16,46 +17,60 @@ export const SOURCES = {
 const MOST_LINES = 20_000;
 const MOST_ORDERS = 1000;
 const MOST_PRODUCTS = 1000; // In one order, as on the order page.
+/** What belongs to an order, not to one line of it. */
+const GROUPED = ['reference', 'storeCode', 'store', 'so', 'date', 'expiry', 'note', 'address'];
 
 /**
- * The columns that are understood, by heading, the best one first. A column is used once, so in a
- * sheet with both Code and Material, Material is the name.
+ * The columns that are understood, by heading, the best one first. Spaces, capitals and signs don't
+ * matter. A column is used once, so in a sheet with both Code and Material, Material is the name. The
+ * SFA report (FieldAssist) has four quantities. Qty ( Unit ) is the one in pieces.
  */
 const HEADINGS = {
-  status: ['status', 'order status'],
+  status: ['status', 'order status', 'delivery status'],
   date: ['order date', 'po date', 'purchase order date', 'date'],
   expiry: ['po expiry date', 'po expiry', 'po expiration date', 'po valid till', 'po valid upto', 'expiry date', 'expiry', 'valid till', 'valid until', 'valid upto'],
-  storeCode: ['ship to party', 'ship to', 'ship to code', 'sap customer code', 'customer code', 'store code', 'outlet code', 'retailer code', 'shop code', 'site code', 'site'],
+  storeCode: ['ship to party', 'ship to', 'ship to code', 'sap customer code', 'customer code', 'store code', 'outlet erp id', 'outlet code', 'retailer code', 'shop code', 'site code', 'site'],
   store: ['store name', 'outlet name', 'retailer name', 'customer name', 'shop name', 'site name', 'entity name', 'store', 'outlet', 'retailer', 'customer', 'shop'],
-  so: ['so name', 'sales officer name', 'sales officer', 'executive name', 'sales executive', 'sales executive name', 'salesman name', 'salesman', 'so'],
-  code: ['sap sku id', 'sap sku', 'sap article', 'article', 'article code', 'article no', 'article number', 'sku code', 'sku id', 'item code', 'product code', 'material code', 'material no', 'material number', 'sku', 'code', 'material'],
+  so: ['so name', 'sales officer name', 'sales officer', 'executive name', 'sales executive', 'sales executive name', 'salesman name', 'salesman', 'so', 'user'],
+  code: ['sap sku id', 'sap sku', 'sap article', 'article', 'article code', 'article no', 'article number', 'sku code', 'sku id', 'item code', 'product code', 'product erp id', 'material code', 'material no', 'material number', 'sku', 'code', 'material'],
   name: ['sku name', 'sku des', 'sku desc', 'sku description', 'product name', 'product', 'item name', 'item', 'item description', 'article description', 'material description', 'material name', 'description', 'discription', 'material', 'name'],
-  qty: ['po qty', 'po quantity', 'order qty', 'order quantity', 'ordered qty', 'quantity', 'qty'],
+  qty: ['qty unit', 'po qty', 'po quantity', 'order qty', 'order quantity', 'ordered qty', 'quantity', 'qty'],
   note: ['remarks', 'remark', 'notes', 'note'],
+  // Only for the list of stores and products that aren't here yet.
+  mc: ['secondary category', 'mc', 'merchandise category', 'category'],
+  mrp: ['product mrp', 'mrp'],
+  address: ['address', 'store address', 'outlet address'],
 };
 const PO_NUMBER = ['po number', 'po no', 'purchase order number', 'purchase order no', 'purchase order', 'customer po', 'po'];
 const ORDER_NUMBER = ['order no', 'order number', 'order id', 'order code', 'sfa order no', 'sfa order number'];
 const REFERENCE = { sfa: [...ORDER_NUMBER, ...PO_NUMBER], chain: [...PO_NUMBER, ...ORDER_NUMBER], store: [...PO_NUMBER, ...ORDER_NUMBER] };
 
+/** What an SFA report can't do without. If SFA renames one of these, the file is refused, not half read. */
+const SFA_NEEDS = { reference: 'the order number (Order No)', storeCode: 'the store’s code (Outlet Erp Id)', so: 'the SO name (User)', code: 'the product’s code (Product ErpId)', qty: 'the quantity (Qty ( Unit ))' };
+
 const lower = (value) => value.toLowerCase();
-const words = (value) => lower(value).replace(/[^a-z0-9]+/g, ' ').trim();
+const squash = (value) => lower(value).replace(/[^a-z0-9]+/g, '');
 const sameName = (value) => lower(value).replace(/\s+/g, ' ').trim();
 const noZeros = (value) => lower(value).replace(/^0+(?=.)/, '');
 const plural = (count, one, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
 
 /** Which column holds what, or null if this row isn't a row of headings. */
 function findColumns(cells, source) {
-  const headings = cells.map(words);
+  const headings = cells.map(squash);
   const at = {};
   const used = new Set();
   for (const [field, aliases] of Object.entries({ reference: REFERENCE[source], ...HEADINGS })) {
     for (const alias of aliases) {
-      const column = headings.findIndex((heading, index) => heading === alias && !used.has(index));
+      const column = headings.findIndex((heading, index) => heading === squash(alias) && !used.has(index));
       if (column < 0) continue;
       at[field] = column;
       used.add(column);
       break;
     }
+  }
+  if (source === 'sfa') {
+    const lost = Object.keys(SFA_NEEDS).filter((field) => at[field] === undefined).map((field) => SFA_NEEDS[field]);
+    if (lost.length && lost.length < 3) throw new HttpError('UPL-03', `This report has no column for ${lost.join(', or ')}. If SFA has renamed it, change the heading back in Excel, and upload it again.`);
   }
   return at.qty !== undefined && (at.code !== undefined || at.name !== undefined) ? at : null;
 }
@@ -105,10 +120,12 @@ export function createUploads({ db, settings }) {
     const sheets = { read: [], skipped: [] };
     const groups = new Map();
     const cancelled = new Set();
+    const empty = new Set();
     const leftOut = [];
     let blank = 0;
     let lines = 0;
     for (const { name: sheet, hidden, rows } of readSheets(bytes)) {
+      if (sheet === GUIDE) continue; // Its example isn't an order.
       const where = (at) => `row ${at}${sheet ? ` of ${sheet}` : ''}`;
       let columns = null;
       let before = null;
@@ -120,7 +137,7 @@ export function createUploads({ db, settings }) {
         }
         if (!columns) continue;
         const cell = (field) => (cells[columns[field]] ?? '').replace(/^'(?=[=+\-@])/, '').replace(/\s+/g, ' ').trim();
-        const row = Object.fromEntries(['reference', 'storeCode', 'store', 'so', 'date', 'expiry', 'note'].map((field) => [field, cell(field)]));
+        const row = Object.fromEntries(GROUPED.map((field) => [field, cell(field)]));
         // A PO number or store that's only on the first row of its order counts for the rows below it too.
         const given = (field) => row[field] && row[field] !== before[field];
         if (before && !given('reference') && !given('storeCode') && !given('store')) {
@@ -130,6 +147,7 @@ export function createUploads({ db, settings }) {
         if (row.reference || row.storeCode || row.store) before = row;
         if (!qty || /^(0+(\.0*)?|-)$/.test(qty)) {
           if (code || name) blank += 1;
+          if (row.reference) empty.add(row.reference);
           continue;
         }
         if (!code && (!name || /^(grand |sub ?)?total\b/i.test(name))) {
@@ -144,19 +162,21 @@ export function createUploads({ db, settings }) {
         if (lines > MOST_LINES) throw new HttpError('UPL-04', `Upload at most ${MOST_LINES.toLocaleString('en-IN')} lines at a time. Split the file, or choose fewer days.`);
         const reference = row.reference || form.reference;
         const key = JSON.stringify([reference, row.storeCode || row.store, reference ? '' : row.date].map(lower));
-        if (!groups.has(key)) groups.set(key, { reference, storeCode: '', store: '', so: '', date: '', expiry: '', note: '', where: where(at), lines: [] });
+        if (!groups.has(key)) groups.set(key, { reference, ...Object.fromEntries(GROUPED.slice(1).map((field) => [field, ''])), where: where(at), lines: [] });
         const group = groups.get(key);
-        for (const field of ['storeCode', 'store', 'so', 'date', 'expiry', 'note']) group[field] ||= row[field];
-        group.lines.push({ code, name, qty, where: where(at) });
+        for (const field of GROUPED.slice(1)) group[field] ||= row[field];
+        group.lines.push({ code, name, qty, mc: cell('mc'), mrp: cell('mrp'), where: where(at) });
       }
-      (columns ? sheets.read : sheets.skipped).push(hidden ? `${sheet} (hidden)` : sheet);
+      if (columns || !LISTS.includes(sheet)) (columns ? sheets.read : sheets.skipped).push(hidden ? `${sheet} (hidden)` : sheet);
     }
     if (!sheets.read.length) {
       throw new HttpError('UPL-03', 'No heading row was found. One row needs headings for the product and the quantity, such as SKU code and Quantity.');
     }
     if (!groups.size && !cancelled.size) throw new HttpError('UPL-05', 'No quantities were found in that file. Fill in the Quantity column, and upload it again.');
     if (groups.size > MOST_ORDERS) throw new HttpError('UPL-04', `Upload at most ${MOST_ORDERS.toLocaleString('en-IN')} orders at a time. Split the file, or choose fewer days.`);
-    return { sheets, groups: [...groups.values()], cancelled: [...cancelled], leftOut, blank };
+    for (const { reference } of groups.values()) empty.delete(reference);
+    for (const reference of cancelled) empty.delete(reference);
+    return { sheets, groups: [...groups.values()], cancelled: [...cancelled], leftOut, blank, empty: empty.size };
   }
 
   /**
@@ -164,10 +184,12 @@ export function createUploads({ db, settings }) {
    * a problem is held back as a whole, so an order is never saved with lines missing.
    */
   async function plan({ bytes, source, form, today }) {
-    const { sheets, groups, cancelled, leftOut, blank } = readOrders({ bytes, source, form });
+    const { sheets, groups, cancelled, leftOut, blank, empty } = readOrders({ bytes, source, form });
     const [retailers, products] = await Promise.all([db.all('SELECT * FROM retailers'), db.all('SELECT * FROM products')]);
-    const ownCode = source === 'sfa' ? 'sfa_code' : 'customer_code';
-    const storeByCode = codeFinder(retailers, [ownCode]); // SFA has codes of its own, which could be another store's in SAP.
+    // SFA has each store's SAP customer number. A store can also have an SFA code of its own, which counts first.
+    const codes = source === 'sfa' ? ['sfa_code', 'customer_code'] : ['customer_code'];
+    const codeOf = (row) => codes.map((field) => row[field]).find(Boolean);
+    const storeByCode = codeFinder(retailers, codes);
     const storesByName = Map.groupBy(retailers, (row) => sameName(row.name));
     const productByCode = codeFinder(products, ['sap_sku', 'sku']);
     const productsByName = Map.groupBy(products, (row) => sameName(row.name));
@@ -184,23 +206,22 @@ export function createUploads({ db, settings }) {
       const found = storeCode && storeByCode(storeCode);
       if (found) return found;
       // A name only counts while the store here has no code of this kind, or the file gives none.
-      const named = (store ? storesByName.get(sameName(store)) ?? [] : []).filter((row) => !storeCode || !row[ownCode]);
+      const named = (store ? storesByName.get(sameName(store)) ?? [] : []).filter((row) => !storeCode || !codeOf(row));
       const said = [storeCode, store].filter(Boolean).join(', ');
       if (named.length > 1) throw new HttpError('UPL-06', `${named.length} stores are called ${store}. Add a Store code column, so the right one is used.`);
       if (!named.length) {
         const [other, ...more] = storeCode && store ? storesByName.get(sameName(store)) ?? [] : [];
-        if (other && !more.length) throw new HttpError('UPL-06', `${store} has the code ${other[ownCode]} here, but ${storeCode} in the file. Correct whichever is wrong.`);
-        throw new HttpError('UPL-06', source === 'sfa' ? `${said} isn’t under Retailers. Add it, or put its SFA store code on the store that’s there.`
-          : `${said} isn’t under Retailers. Add it, or correct its code.`);
+        if (other && !more.length) throw new HttpError('UPL-06', `${store} has the code ${codeOf(other)} here, but ${storeCode} in the file. Correct whichever is wrong.`);
+        throw new HttpError('UPL-06', `${said} isn’t under Retailers. Add it, or correct its code.`);
       }
       if (storeCode) notes.push(`Matched by name, because ${storeCode} isn’t on any store.`);
       return named[0];
     }
 
-    function findProduct({ code, name }) {
+    function findProduct({ code, name, mc, mrp }) {
       if (code) {
         const found = productByCode(code);
-        if (!found) newProducts.set(lower(code), { code, name });
+        if (!found) newProducts.set(lower(code), { code, name, mc, mrp });
         if (!found) throw new HttpError('UPL-06', `${[code, name].filter(Boolean).join(', ')} isn’t under Products.`);
         return found;
       }
@@ -257,6 +278,7 @@ export function createUploads({ db, settings }) {
       const so = group.so || form.so || retailer?.so_name || '';
       if (!so) notes.push('No SO name.');
       if (source === 'chain' && !group.reference) notes.push('No PO number, so SAP gets the usual wording from Settings.');
+      if (source === 'chain' && !expiry) notes.push('No PO expiry date.');
       for (const [value, label, max] of [[group.reference, `The ${SOURCES[source].number} number`, 35], [so, 'The SO name', 60], [group.note, 'The note', 500]]) {
         attempt(() => text(value, label, { max }));
       }
@@ -269,7 +291,7 @@ export function createUploads({ db, settings }) {
       const files = list.map(({ product }) => fileOf(product.category));
       return {
         requestId, retailer, reference: group.reference, so, orderDate, expiry, note: group.note, where: group.where, items: list, problems, notes,
-        newStore: unknown ? { code: group.storeCode, name: group.store, so } : null,
+        newStore: unknown ? { code: group.storeCode, name: group.store, so, address: group.address } : null,
         store: retailer?.name ?? (group.store || group.storeCode), qty: list.reduce((sum, { qty }) => sum + qty, 0), lines: group.lines.length,
         focused: files.filter((file) => file === 'focused').length, other: files.filter((file) => file === 'other').length, noMc: files.filter((file) => !file).length,
       };
@@ -295,7 +317,7 @@ export function createUploads({ db, settings }) {
       order.changed = quantities.size !== order.items.length || order.items.some(({ product, qty }) => quantities.get(product.id) !== qty);
     }
     return {
-      orders, sheets, leftOut, blank, cancelled: cancelled.length, newProducts: [...newProducts.values()],
+      orders, sheets, leftOut, blank, empty, cancelled: cancelled.length, newProducts: [...newProducts.values()],
       cancelledHere: cancelledIds.map((requestId) => hereById.get(requestId)?.[0]).filter(Boolean).map(({ number, reference }) => ({ number, reference })),
     };
   }

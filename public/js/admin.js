@@ -476,12 +476,12 @@ async function showOrders() {
 /** The three kinds of orders. `type` is which stores they come from. */
 const KINDS = {
   sfa: {
-    title: 'SFA orders', type: 'sfa', about: 'The order report from the SFA app, as it downloads. It already has the SO name on each order.',
-    wants: 'Upload the report as .xlsx or .csv, without changing it. Orders cancelled in SFA are left out, and orders uploaded before aren’t added twice.',
+    title: 'SFA orders', type: 'sfa', about: 'The secondary order report from the SFA app, as it downloads. It already has the SO name on each order.',
+    wants: 'Upload the report as .xlsx or .csv, without changing it. Visits without an order and orders cancelled in SFA are left out, and orders uploaded before aren’t added twice.',
   },
   chain: {
     title: 'Chain outlet orders', type: 'chain', about: 'Orders from chain outlets in an Excel sheet, with PO number, PO expiry date and SO name.', template: 'chain-orders.xlsx',
-    wants: 'One sheet can hold many POs for many outlets. They’re numbered in the order they come in the sheet.',
+    wants: 'Fill in the format sheet, which explains each column and lists your stores and products. One sheet can hold many POs for many outlets. They’re numbered in the order they come in the sheet.',
   },
   store: {
     title: 'Franchise store orders', type: 'franchise', about: 'Stores place these on the portal themselves. Upload a sheet only for a store that sent you one.', template: 'store-order.xlsx',
@@ -514,7 +514,7 @@ async function showUpload() {
     const file = h('input', { id: 'f-file', type: 'file', required: true, accept: '.xlsx,.xls,.csv,.txt' });
     const button = h('button', { class: 'button primary', type: 'submit' }, 'Check file');
     const template = h('button', { class: 'text-button', type: 'button', onclick: () => busy(template, async () =>
-      saveFile(await api(`/admin/uploads/template?source=${source}`, { file: XLSX }), kind.template), error) }, 'Download an empty sheet to fill in');
+      saveFile(await api(`/admin/uploads/template?source=${source}`, { file: XLSX }), kind.template), error) }, source === 'chain' ? 'Download the format sheet' : 'Download an empty sheet to fill in');
     const store = h('select', { id: 'f-retailer', name: 'retailer' }, option('', 'As in the sheet'), shops.map((r) => option(String(r.id), [r.name, r.customer_code].filter(Boolean).join(', '))));
 
     const form = h('form', {
@@ -549,7 +549,7 @@ async function showUpload() {
   }
 
   /** Everything found in the file, before anything is saved. */
-  function drawResult(result, kind, { orders, ready, newStores, newProducts, leftOut, cancelled, cancelledHere, sheets }, save) {
+  function drawResult(result, kind, { orders, ready, newStores, newProducts, leftOut, empty, cancelled, cancelledHere, sheets }, save) {
     const count = (state) => orders.filter((order) => order.state === state).length;
     const [here, held] = [count('here'), count('problem')];
     const error = h('p', { class: 'error', role: 'alert' });
@@ -573,7 +573,7 @@ async function showUpload() {
       return h('div', { class: 'notice warning alert' },
         h('p', {}, h('b', {}, `${plural(list.length, what)} in this file ${one ? 'isn’t' : 'aren’t'} under ${page} yet.`), ` If ${one ? 'it’s' : 'they’re'} right, copy ${one ? 'it' : 'them'} and paste into Import ${page.toLowerCase()}. Then check this file again.`), copy);
     }
-    const shopHeadings = kind.type === 'sfa' ? ['Name', 'SFA store code', 'Store type', 'SO name', 'Ship-to party', 'Plant code'] : ['Name', 'Ship-to party', 'Store type', 'SO name', 'Plant code'];
+    const shopHeadings = ['Name', 'Ship-to party', 'Store type', 'SO name', 'Plant code', 'Address'];
     const STATES = { ready: ['success', 'Ready'], here: ['muted', 'Here already'], problem: ['failed', 'Left out'] };
     const order = { problem: 0, ready: 1, here: 2 };
     const sorted = held ? [...orders].sort((a, b) => order[a.state] - order[b.state]) : orders;
@@ -582,11 +582,12 @@ async function showUpload() {
     result.replaceChildren(
       h('h2', {}, 'What’s in this file'),
       h('p', { class: 'summary' }, [`${plural(ready, 'order')} ready to save.`, here && `${here} here already.`, held && `${held} left out until ${held === 1 ? 'its problem is' : 'their problems are'} put right.`,
+        empty && (kind.type === 'sfa' ? `${plural(empty, 'store visit')} without an order, so skipped.` : `${plural(empty, 'PO')} without any quantity, so skipped.`),
         cancelled && `${cancelled} cancelled in SFA, so skipped.`, sheets.skipped.filter(Boolean).length > 0 && `Sheets without orders: ${sheets.skipped.join(', ')}.`].filter(Boolean).join(' ')),
       cancelledHere.length ? h('div', { class: 'notice warning' }, `Cancelled in SFA after being uploaded: ${cancelledHere.map(({ number, reference }) => `${number} (SFA order ${reference})`).join(', ')}. Cancel ${cancelledHere.length === 1 ? 'it' : 'them'} under Orders too, if SAP hasn’t had ${cancelledHere.length === 1 ? 'it' : 'them'} yet.`) : '',
       leftOut.length ? h('div', { class: 'notice warning' }, `There’s a quantity but no product in ${leftOut.slice(0, 5).join(', ')}${leftOut.length > 5 ? ` and ${leftOut.length - 5} more` : ''}. Totals are fine to leave out. Check that nothing else is missing.`) : '',
-      missing(newStores, 'store', 'Retailers', shopHeadings, ({ code, name, so }) => [name || code, code, TYPES[kind.type], so]),
-      missing(newProducts, 'product', 'Products', ['SAP SKU ID', 'Name', 'MC'], ({ code, name }) => [code, name, '']),
+      missing(newStores, 'store', 'Retailers', shopHeadings, ({ code, name, so, address }) => [name || code, code, TYPES[kind.type], so, '', address]),
+      missing(newProducts, 'product', 'Products', ['SAP SKU ID', 'Name', 'MC', 'MRP'], ({ code, name, mc, mrp }) => [code, name, mc, mrp]),
       h('div', { class: 'actions' }, ready > 0 && button), error,
       table(['Order', 'Store and SO', 'Quantity', 'What happens'], sorted.map((o) => h('tr', {},
         h('td', { class: 'nowrap' }, h('b', {}, o.reference || 'No PO number'), h('span', { class: 'sub' }, formatDay(o.order_date)), o.po_expiry && h('span', { class: 'sub' }, `Expires ${formatDay(o.po_expiry)}`)),
@@ -972,7 +973,7 @@ async function showRetailers() {
           field('Nilgiris plant code', input('nilgiris_plant', retailer?.nilgiris_plant, { maxlength: 10 }), 'For products outside the focused MCs. Empty uses the one in Settings.')),
         h('div', { class: 'pair' },
           field('Cut-off time (optional)', input('cutoff', retailer?.cutoff, { type: 'time' }), 'Only if it’s different from the usual one.'),
-          field('SFA store code (optional)', input('sfa_code', retailer?.sfa_code, { maxlength: 40 }), 'The store’s code in the SFA app, so its orders are found.')),
+          field('SFA store code (optional)', input('sfa_code', retailer?.sfa_code, { maxlength: 40 }), 'Only if the SFA app has a different code from the ship-to party.')),
         h('div', { class: 'pair' },
           field('Email', input('email', retailer?.email, { type: 'email', maxlength: 200 })),
           field('Phone', input('phone', retailer?.phone, { type: 'tel', maxlength: 40 }))),

@@ -64,13 +64,14 @@ Only franchise stores sign in. Chain outlets and SFA stores are in the list so t
 
 | Card | What to upload | Store | SO name | PO number |
 | --- | --- | --- | --- | --- |
-| SFA orders | The order report from the SFA app, unchanged | By SFA store code | In the report | The SFA order number |
-| Chain outlet orders | A sheet with PO number, PO date, PO expiry date, SO name, Store code, Store name, SKU code, Product and Quantity | By ship-to party, or by name if the sheet has no code | In the sheet, or from Store and SO | In the sheet |
+| SFA orders | The secondary order report from the SFA app (FieldAssist), unchanged | By Outlet Erp Id, which is the ship-to party | The User column | The SFA order number |
+| Chain outlet orders | The format sheet, which you download from this card. It explains each column, and lists your chain outlets, SO names and products to choose from | By ship-to party, or by name if the sheet has no code | In the sheet, or from Store and SO | In the sheet |
 | Franchise store orders | One store's order sheet. Stores that use the portal don't need this | Chosen on the page | From Store and SO | Optional |
 
 - Files can be .xlsx or .csv, up to 5 MB and 1,000 orders. Headings can be on any row and in any order, and every sheet in the workbook is read. Each card has an empty sheet to download, except SFA.
+- **The SFA report** also lists store visits without an order. Those are skipped and counted. The quantity used is `Qty ( Unit )`, which is in pieces. If a later version of the report renames the order number, store, SO, product or quantity column, the upload stops and names it. The headings it knows are in `HEADINGS` in `server/uploads.js`.
 - A PO number, store or SO name written only on the first row of an order counts for the rows under it. Rows without a quantity are skipped.
-- An order with a problem, such as a product that isn't in the portal, is left out as a whole and the reason is shown. The others can still be saved. Stores and products that are missing can be copied from the page and pasted into the import.
+- An order with a problem, such as a product that isn't in the portal, is left out as a whole and the reason is shown. The others can still be saved. Stores and products that are missing can be copied from the page and pasted into the import. From the SFA report they come with the SO name and address, and the MC (its secondary category) and MRP.
 - Uploading the same file again adds only what's new. An order cancelled in the portal can be uploaded again.
 - Orders are numbered in the order of the sheet. They aren't emailed.
 - **Recent uploads** lists the last 20, each with its own SAP download. **Cancel orders** takes back an upload's orders that are still new and not in a SAP file.
