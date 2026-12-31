@@ -625,10 +625,10 @@ async function showUpload() {
         h('td', { class: 'wide' }, h('b', {}, KINDS[u.source].title), h('span', { class: 'sub' }, u.name), h('span', { class: 'sub' }, `${formatDate(u.created_at)}, ${formatTime(u.created_at)}, by ${u.saved_by}`)),
         h('td', { class: 'nowrap' }, h('button', { class: 'text-button subject', type: 'button', onclick: () => showOnly(u.id) }, plural(u.orders, 'order')),
           h('span', { class: 'sub' }, u.first === u.last ? `Number ${u.first}` : `${u.first} to ${u.last}`), h('span', { class: 'sub' }, `For ${formatDay(u.delivery_date)}`)),
-        h('td', {}, u.waiting ? badge('warning', `${plural(u.waiting, 'line')} to download`) : badge('success', 'All downloaded')),
+        h('td', {}, !u.live ? badge('muted', 'Cancelled') : u.waiting ? badge('warning', `${plural(u.waiting, 'line')} to download`) : badge('success', 'All downloaded')),
         h('td', { class: 'last wide' }, h('div', { class: 'actions' },
           u.untouched > 0 && h('button', { class: 'text-button danger', type: 'button', onclick: () => cancelUpload(u) }, 'Cancel orders'),
-          h('button', { class: 'button', type: 'button', onclick: () => sapDialog(u) }, 'Download for SAP'))))))
+          u.live > 0 && h('button', { class: 'button', type: 'button', onclick: () => sapDialog(u) }, 'Download for SAP'))))))
         : h('p', { class: 'empty' }, 'Nothing has been uploaded yet.')));
   if (uploadKind) choose(uploadKind);
 }

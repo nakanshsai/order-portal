@@ -357,6 +357,7 @@ export function createUploads({ db, settings }) {
   /** The newest uploads, with how much of each still has to go to SAP. */
   const recent = () => db.all(
     `SELECT u.*, COUNT(DISTINCT o.id) AS orders, MIN(o.number) AS first, MAX(o.number) AS last, MIN(o.delivery_date) AS delivery_date,
+            COUNT(DISTINCT CASE WHEN o.status != 'cancelled' THEN o.id END) AS live,
             COUNT(DISTINCT CASE WHEN o.status = 'new' AND o.sap_at = '' THEN o.id END) AS untouched,
             COUNT(CASE WHEN o.status != 'cancelled' AND i.sap_at = '' THEN 1 END) AS waiting
      FROM (SELECT * FROM uploads ORDER BY created_at DESC LIMIT 20) u JOIN orders o ON o.upload_id = u.id JOIN order_items i ON i.order_id = o.id

@@ -191,6 +191,8 @@ test('chain outlet orders carry a PO number, PO expiry date and SO name, in the 
   await admin('PATCH', `/api/admin/orders/${first.id}`, { status: 'confirmed' });
   assert.equal((await admin('POST', `/api/admin/uploads/${upload.id}/cancel`)).body.count, 1);
   assert.deepEqual((await orders()).map((o) => o.status), ['cancelled', 'confirmed']);
+  const { uploads: [after] } = (await admin('GET', '/api/admin/uploads')).body;
+  assert.deepEqual([after.orders, after.live, after.untouched, after.waiting], [2, 1, 0, 2]);
   assert.equal((await admin('POST', '/api/admin/uploads/00000000-0000-4000-8000-000000000000/cancel')).body.code, 'UPL-09');
 });
 
