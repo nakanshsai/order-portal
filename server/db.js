@@ -106,6 +106,14 @@ const SCHEMA = [
     pack_size TEXT NOT NULL DEFAULT '',
     mrp REAL
   )`,
+  // Files of orders uploaded by the team. The orders themselves point back here.
+  `CREATE TABLE IF NOT EXISTS uploads (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    saved_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  )`,
   // Unexpected errors, so the admin can look up a reference someone reads out. Kept for 30 days.
   `CREATE TABLE IF NOT EXISTS problems (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -130,15 +138,24 @@ const PRODUCT_DETAILS = {
 };
 const ADDED = {
   products: PRODUCT_DETAILS,
-  order_items: PRODUCT_DETAILS,
+  // `sap_at` is when the line was put in a file for SAP, and `sap_to` is which one: 'focused' for
+  // BrandBridge's, or 'other' for the Nilgiris one. An order's lines can be split between the two.
+  order_items: {
+    ...PRODUCT_DETAILS, category: `TEXT NOT NULL DEFAULT ''`, sap_at: `TEXT NOT NULL DEFAULT ''`, sap_to: `TEXT NOT NULL DEFAULT ''`,
+  },
   // `customer_code` is SAP's ship-to party. `sold_to` is empty when it's the same, and `cutoff` when it's the usual one.
+  // `type` is franchise, chain or sfa. Only franchise stores sign in. `so_name` is the sales officer (SO) who looks after the store.
   retailers: {
     customer_code: `TEXT NOT NULL DEFAULT ''`, sold_to: `TEXT NOT NULL DEFAULT ''`, plant: `TEXT NOT NULL DEFAULT ''`, cutoff: `TEXT NOT NULL DEFAULT ''`,
+    type: `TEXT NOT NULL DEFAULT 'franchise'`, so_name: `TEXT NOT NULL DEFAULT ''`, sfa_code: `TEXT NOT NULL DEFAULT ''`, nilgiris_plant: `TEXT NOT NULL DEFAULT ''`,
   },
-  // `placed_by` is the team member who placed it for the shop. `sap_at` is when it was put in a file for SAP.
+  // `placed_by` is the team member who placed it for the shop. `sap_at` is when any of it was last put in a file for SAP.
+  // `source` is store, chain or sfa. `reference` is the chain's PO number or the SFA order number.
   orders: {
     customer_code: `TEXT NOT NULL DEFAULT ''`, sold_to: `TEXT NOT NULL DEFAULT ''`, plant: `TEXT NOT NULL DEFAULT ''`,
     delivery_date: `TEXT NOT NULL DEFAULT ''`, placed_by: `TEXT NOT NULL DEFAULT ''`, sap_at: `TEXT NOT NULL DEFAULT ''`,
+    source: `TEXT NOT NULL DEFAULT 'store'`, so_name: `TEXT NOT NULL DEFAULT ''`, reference: `TEXT NOT NULL DEFAULT ''`,
+    po_expiry: `TEXT NOT NULL DEFAULT ''`, upload_id: `TEXT NOT NULL DEFAULT ''`, nilgiris_plant: `TEXT NOT NULL DEFAULT ''`,
   },
   // The team member who signed in. On a retailer's session, the one ordering for them. 0 is the main admin.
   sessions: { staff_id: 'INTEGER' },
@@ -147,8 +164,10 @@ const ADDED = {
 // These need the added columns. An empty code can repeat, but a real one belongs to one row.
 const LATE_INDEXES = [
   `CREATE INDEX IF NOT EXISTS orders_delivery ON orders (delivery_date)`,
+  `CREATE INDEX IF NOT EXISTS orders_upload ON orders (upload_id) WHERE upload_id != ''`,
   `CREATE UNIQUE INDEX IF NOT EXISTS products_sap_sku ON products (sap_sku COLLATE NOCASE) WHERE sap_sku != ''`,
   `CREATE UNIQUE INDEX IF NOT EXISTS retailers_customer_code ON retailers (customer_code COLLATE NOCASE) WHERE customer_code != ''`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS retailers_sfa_code ON retailers (sfa_code COLLATE NOCASE) WHERE sfa_code != ''`,
 ];
 
 async function upgrade(client) {

@@ -29,11 +29,13 @@ Everything in this table is in the admin area, and changes apply straight away.
 | The cut-off time, delivery days, and what happens after the cut-off | Settings, Delivery and cut-off |
 | Logins for the sales team and the warehouse | Settings, Team |
 | The fixed columns of the SAP file, its PO number, and the list of plants | Settings, SAP file |
+| Which MCs are focused, and the codes for the Nilgiris file | Settings, Focused MCs and the Nilgiris file |
+| Which SO looks after which store | Retailers, Store and SO |
 | How long people stay signed in | Settings, Staying signed in |
 | One product's SAP SKU ID, name, brand, category (MC), pack size or MRP | Products, Edit |
 | Many products at once | Products, Download products, then Import products |
 | Which products can be ordered | Products, the switch beside each one, or tick several |
-| A retailer's entity name, SAP ship-to party, sold-to party, plant, own cut-off, email, phone, username or password | Retailers, Edit |
+| A retailer's entity name, SAP ship-to party, sold-to party, plant, Nilgiris plant, store type, SO name, SFA store code, own cut-off, email, phone, username or password | Retailers, Edit |
 
 ## Product and retailer masters
 
@@ -42,7 +44,7 @@ Both can be filled from a list exported from SAP. Copy the rows with their headi
 | Master | Headings it understands | How a row finds what's already here |
 | --- | --- | --- |
 | Products | SAP SKU ID (or Article), SKU, Name, Brand, MC (or Category), Pack size, MRP, Unit, Active | By SKU code or SAP SKU ID, or by the same name if there's no SAP SKU ID yet |
-| Retailers | Ship-to party (or Customer code), Sold-to party, Plant code, Cut-off time, Entity name, Email, Phone, Address, Username, Password, Active | By username or ship-to party, or by the same name if there's no ship-to party yet |
+| Retailers | Ship-to party (or Customer code), Sold-to party, Plant code, Cut-off time, Entity name, Email, Phone, Address, Username, Password, Active, Store type (Franchise, Chain or SFA), SO name, SFA store code, Nilgiris plant code | By username, ship-to party or SFA store code, or by the same name if there's no ship-to party yet |
 
 The Products page lists what is still missing, such as MRP or SAP SKU ID. Past orders keep the pack size and MRP they were placed with.
 
@@ -51,6 +53,27 @@ Format long codes and phone numbers as Text in Excel before copying, or Excel sh
 **Changing many SKU codes:** choose **Download products** and open the file in Excel or Google Sheets. Type each new code under **New SKU**, leave the old code where it is, then import the file. Past orders keep the code they were placed with.
 
 The ship-to party tells shops apart, so each belongs to one retailer. Shops can share a sold-to party. Leave it empty when it's the same as the ship-to party.
+
+Only franchise stores sign in. Chain outlets and SFA stores are in the list so that uploaded orders can find them, and they need no password.
+
+**Store and SO** (on the Retailers page) says which sales officer (SO) looks after each store. Every order a store places carries that name. Change it beside the store, or import a list with Customer code (or Store name) and SO name. The import never adds a store.
+
+## Uploading orders
+
+**Upload** in the admin area has three cards. Choose one, choose the file and press **Check file**. Everything in it is listed, and nothing is saved until you press **Save**.
+
+| Card | What to upload | Store | SO name | PO number |
+| --- | --- | --- | --- | --- |
+| SFA orders | The order report from the SFA app, unchanged | By SFA store code | In the report | The SFA order number |
+| Chain outlet orders | A sheet with PO number, PO date, PO expiry date, SO name, Store code, Store name, SKU code, Product and Quantity | By ship-to party, or by name if the sheet has no code | In the sheet, or from Store and SO | In the sheet |
+| Franchise store orders | One store's order sheet. Stores that use the portal don't need this | Chosen on the page | From Store and SO | Optional |
+
+- Files can be .xlsx or .csv, up to 5 MB and 1,000 orders. Headings can be on any row and in any order, and every sheet in the workbook is read. Each card has an empty sheet to download, except SFA.
+- A PO number, store or SO name written only on the first row of an order counts for the rows under it. Rows without a quantity are skipped.
+- An order with a problem, such as a product that isn't in the portal, is left out as a whole and the reason is shown. The others can still be saved. Stores and products that are missing can be copied from the page and pasted into the import.
+- Uploading the same file again adds only what's new. An order cancelled in the portal can be uploaded again.
+- Orders are numbered in the order of the sheet. They aren't emailed.
+- **Recent uploads** lists the last 20, each with its own SAP download. **Cancel orders** takes back an upload's orders that are still new and not in a SAP file.
 
 ## Delivery and the cut-off
 
@@ -65,7 +88,7 @@ The team signs in at `/admin` with a username. The main admin leaves the usernam
 | Login | Can do |
 | --- | --- |
 | Main admin | Everything |
-| Sales manager | Order for any retailer, add and change products and retailers, see orders and totals, download the SAP file |
+| Sales manager | Order for any retailer, add and change products and retailers, upload orders, see orders and totals, download the SAP file |
 | Warehouse | See orders and totals, change an order's status, download the SAP file |
 
 To order for a shop, choose **New order** on the Orders page. The order shows who placed it. What each login can do is the `ALLOWED` list in `server/app.js`; anything not on it is only for the main admin.
@@ -76,7 +99,16 @@ To order for a shop, choose **New order** on the Orders page. The order shows wh
 
 - Each order goes in one file only. Orders placed later are in the next file. Tick **Include orders already downloaded** to get everything again.
 - Orders missing a ship-to party, plant or SAP SKU ID are left out and listed, because SAP would refuse them. Cancelled orders are left out too.
-- A shop's second order of the day gets `-2` at the end of its PO number.
+- A shop's second order of the day gets `-2` at the end of its PO number. A chain's own PO number, and the SFA order number, go to SAP as they are.
+
+**Focused MCs and the Nilgiris file.** Once any MC is ticked in Settings, there are two files with a button each:
+
+| File | Products | Plant | Other codes |
+| --- | --- | --- | --- |
+| BrandBridge | In a focused MC | The store's plant code | Settings, SAP file |
+| Nilgiris | All others | The store's Nilgiris plant code, or the one in Settings | Settings, Focused MCs and the Nilgiris file |
+
+One order can have lines in both files. Each line goes in one file only, even if its MC is moved later. While any product in an order has no MC, the whole order waits and is listed.
 
 ## How retailers sign in
 
@@ -118,7 +150,7 @@ Every problem has its own code, such as `NET-01` for no internet. The code is sh
 | `APP` | The browser or the page |
 | `SYS` | The server and database |
 | `SIGN`, `CODE` | Signing in, and one-time codes |
-| `ORD` | Orders |
+| `ORD`, `UPL` | Orders, and uploading them |
 | `FORM`, `PROD`, `SHOP`, `TEAM`, `IMP` | Forms, products, retailers, team logins and imports |
 | `SET`, `MAIL` | Settings and emails |
 

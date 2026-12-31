@@ -150,7 +150,7 @@ export function createAuth({ db, settings, codes, log = console }) {
       const contact = codes.contactOf(login);
       const account = `retailer:${contact || login.toLowerCase()}`;
       const shops = await guarded(req, account, async () => {
-        const named = await db.get('SELECT * FROM retailers WHERE username = ? AND active = 1', [login]);
+        const named = await db.get('SELECT * FROM retailers WHERE username = ? AND active = 1 AND type = ?', [login, 'franchise']);
         const others = contact ? await codes.retailersWith(contact) : [];
         const possible = [...(named ? [named] : []), ...others.filter((retailer) => retailer.id !== named?.id)]
           .filter((retailer) => retailer.password_hash).slice(0, 10);
@@ -272,7 +272,7 @@ export function createAuth({ db, settings, codes, log = console }) {
       const token = readCookie(req, 'retailer_session');
       req.retailer = token && (await db.get(
         `SELECT retailers.id, retailers.name, retailers.username, retailers.email, retailers.phone, retailers.address,
-                retailers.customer_code, retailers.sold_to, retailers.plant, retailers.cutoff,
+                retailers.customer_code, retailers.sold_to, retailers.plant, retailers.nilgiris_plant, retailers.so_name, retailers.cutoff,
                 CASE WHEN staff_id = 0 THEN 'Admin' ELSE COALESCE(staff.name, '') END AS placed_by
          FROM sessions JOIN retailers ON retailers.id = sessions.retailer_id LEFT JOIN staff ON staff.id = sessions.staff_id
          WHERE token_hash = ? AND sessions.role = 'retailer' AND expires_at > ? AND retailers.active = 1

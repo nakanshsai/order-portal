@@ -60,6 +60,16 @@ const START = {
   sapText: 'X',
   sapDate: 'order',
   sapPo: '{customer}{day}{channel}',
+  sapSfaPo: 'reference',
+
+  // Products in a focused MC go in BrandBridge's SAP file, and the rest in the Nilgiris one. While
+  // none are chosen, everything goes in BrandBridge's. Empty Nilgiris columns are the same as BrandBridge's.
+  focusedMcs: [],
+  nilgirisDocType: '',
+  nilgirisSalesOrg: '',
+  nilgirisChannel: '',
+  nilgirisDivision: '',
+  nilgirisPlant: '',
 
   retailerDays: 60,
   adminDays: 14,
@@ -69,6 +79,7 @@ const START = {
 const SECRETS = ['resendKey', 'smtpPassword', 'msg91Key'];
 const ORDER_DETAILS = ['number', 'retailer', 'date', 'business'];
 const PO_DETAILS = ['customer', 'day', 'channel', 'number'];
+const TEXT_DETAILS = ['so', 'reference', 'expiry', 'number'];
 const CODE_DETAILS = ['code', 'business', 'minutes'];
 
 /** Puts an order's details into wording such as "Order {number} from {retailer}". */
@@ -174,9 +185,20 @@ const CHECKS = {
   sapChannel: (value) => text(value, 'Distribution channel', { max: 10, required: true }),
   sapDivision: (value) => text(value, 'Division', { max: 10, required: true }),
   sapDescription: (value) => text(value, 'Description column', { max: 40 }),
-  sapText: (value) => text(value, 'Text column', { max: 40 }),
+  sapText: wording('Text column', TEXT_DETAILS, { max: 40, required: false }),
   sapDate: oneOf(['order', 'delivery'], 'Choose which date goes to SAP.'),
   sapPo: wording('PO number', PO_DETAILS, { max: 60 }),
+  sapSfaPo: oneOf(['reference', 'usual'], 'Choose the PO number for SFA orders.'),
+  focusedMcs(value) {
+    if (!Array.isArray(value) || value.length > 1000) throw new HttpError('FORM-07', 'Reload the page and try again.');
+    const names = value.map((name) => text(name, 'Each MC', { max: 60 })).filter(Boolean);
+    return [...new Map(names.map((name) => [name.toLowerCase(), name])).values()];
+  },
+  nilgirisDocType: (value) => text(value, 'Nilgiris doc type', { max: 10 }),
+  nilgirisSalesOrg: (value) => text(value, 'Nilgiris sales organisation', { max: 10 }),
+  nilgirisChannel: (value) => text(value, 'Nilgiris distribution channel', { max: 10 }),
+  nilgirisDivision: (value) => text(value, 'Nilgiris division', { max: 10 }),
+  nilgirisPlant: (value) => text(value, 'Nilgiris plant code', { max: 10 }),
   retailerDays: (value) => whole(value, 'Days retailers stay signed in', { min: 1, max: 365 }),
   adminDays: (value) => whole(value, 'Days you stay signed in', { min: 1, max: 365 }),
 };

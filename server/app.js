@@ -12,8 +12,10 @@ import { emailAddress, HttpError, id, price, text } from './http.js';
 import { offlineWorker } from './offline.js';
 import { errorPage } from './page.js';
 import { createProblems } from './problems.js';
-import { sapFile, sapOrders } from './sap.js';
+import { claimForSap, isSplit, sapFile, sapOrders } from './sap.js';
 import { timeOfDay } from './settings.js';
+import { createUploads, SOURCES } from './uploads.js';
+import { toXlsx } from './xlsx.js';
 
 const PUBLIC = fileURLToPath(new URL('../public/', import.meta.url));
 const PAGE = 100;
@@ -35,6 +37,9 @@ const ALLOWED = [
   ['POST', /^\/(products|retailers)(\/import)?$/, SALES],
   ['POST', /^\/products\/bulk$/, SALES],
   ['PUT', /^\/(products|retailers)\/\d+$/, SALES],
+  ['GET', /^\/(uploads|uploads\/template|so\.csv)$/, SALES],
+  ['POST', /^\/(uploads|uploads\/[0-9a-f-]+\/cancel|so\/import)$/, SALES],
+  ['PATCH', /^\/retailers\/\d+$/, SALES],
 ];
 const isAllowed = ({ role }, method, path) => role === 'admin'
   || ALLOWED.some(([verb, address, roles]) => verb === method && address.test(path) && roles.includes(role));
@@ -47,6 +52,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
   const codes = createCodes({ db, settings, mailer, makeSms, log });
   const auth = createAuth({ db, settings, codes, log });
   const problems = createProblems({ db, log });
+  const uploads = createUploads({ db, settings });
   const marks = (list) => list.map(() => '?').join(', ');
 
   const localDate = (date) => clock(settings.values.timeZone, date).day;
@@ -91,7 +97,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
     if (!orders.length) return [];
     const ids = orders.map((order) => order.id);
     const [items, emails] = await Promise.all([
-      db.all(`SELECT order_id, product_id, sku, sap_sku, name, brand, pack_size, mrp, unit, qty FROM order_items
+      db.all(`SELECT order_id, product_id, sku, sap_sku, name, brand, category, pack_size, mrp, unit, qty, sap_to FROM order_items
               WHERE order_id IN (${marks(ids)}) ORDER BY id`, ids),
       db.all(`SELECT order_id, kind, recipient, status, error FROM order_emails WHERE order_id IN (${marks(ids)})`, ids),
     ]);
@@ -105,7 +111,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
   }
 
   const forRetailer = ({ id, number, status, note, order_date, delivery_date, placed_by, created_at, items }) =>
-    ({ id, number, status, note, order_date, delivery_date, placed_by, created_at, items });
+    ({ id, number, status, note, order_date, delivery_date, placed_by, created_at, items: items.map(({ sap_to, ...item }) => item) });
 
   // ---- Retailers placing orders ----
 
@@ -236,7 +242,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
     const deliveryDate = chosenDelivery(retailer, req.body.delivery);
     const ids = [...quantities.keys()];
     const products = await db.all(
-      `SELECT id, sku, sap_sku, name, brand, pack_size, mrp, unit FROM products WHERE active = 1 AND id IN (${marks(ids)})
+      `SELECT id, sku, sap_sku, name, brand, category, pack_size, mrp, unit FROM products WHERE active = 1 AND id IN (${marks(ids)})
        ORDER BY category = '', category COLLATE NOCASE, name COLLATE NOCASE`, ids);
     if (products.length !== ids.length) {
       const found = new Set(products.map((p) => p.id));
@@ -250,15 +256,15 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
       await db.batch([
         {
           sql: `INSERT INTO orders (number, request_id, retailer_id, retailer_name, retailer_email, retailer_phone, retailer_address,
-                                    customer_code, sold_to, plant, note, order_date, delivery_date, placed_by, created_at)
-                VALUES ((SELECT MAX(?, COALESCE(MAX(number), 0) + 1) FROM orders), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                                    customer_code, sold_to, plant, nilgiris_plant, so_name, note, order_date, delivery_date, placed_by, created_at)
+                VALUES ((SELECT MAX(?, COALESCE(MAX(number), 0) + 1) FROM orders), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           args: [orderNumberFrom, requestId, retailer.id, retailer.name, retailer.email, retailer.phone, retailer.address,
-            retailer.customer_code, retailer.sold_to, retailer.plant, note, localDate(now), deliveryDate, retailer.placed_by, now.toISOString()],
+            retailer.customer_code, retailer.sold_to, retailer.plant, retailer.nilgiris_plant, retailer.so_name, note, localDate(now), deliveryDate, retailer.placed_by, now.toISOString()],
         },
         ...products.map((product) => ({
-          sql: `INSERT INTO order_items (order_id, product_id, sku, sap_sku, name, brand, pack_size, mrp, unit, qty)
-                SELECT id, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM orders WHERE request_id = ?`,
-          args: [product.id, product.sku, product.sap_sku, product.name, product.brand, product.pack_size, product.mrp, product.unit,
+          sql: `INSERT INTO order_items (order_id, product_id, sku, sap_sku, name, brand, category, pack_size, mrp, unit, qty)
+                SELECT id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM orders WHERE request_id = ?`,
+          args: [product.id, product.sku, product.sap_sku, product.name, product.brand, product.category, product.pack_size, product.mrp, product.unit,
             quantities.get(product.id), requestId],
         })),
         ...emails.map(([kind, recipient]) => ({
@@ -392,6 +398,9 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
   function sendCsv(res, name, rows) {
     res.type('text/csv').attachment(name).send(toCsv(rows));
   }
+  function sendXlsx(res, name, file) {
+    res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').attachment(name).send(file);
+  }
 
   admin.get('/me', async (req, res) => {
     // Once an order is confirmed someone has seen it, so its failed email no longer needs a warning.
@@ -407,11 +416,16 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
 
   // -- Settings --
 
-  admin.get('/settings', async (req, res) => res.json({ settings: await settings.view() }));
+  /** The settings, and every MC there is to choose from. */
+  const settingsPage = async () => ({
+    settings: await settings.view(),
+    mcs: await db.all(`SELECT MIN(category) AS name, COUNT(*) AS products FROM products WHERE category != '' GROUP BY category COLLATE NOCASE ORDER BY name COLLATE NOCASE`),
+  });
+  admin.get('/settings', async (req, res) => res.json(await settingsPage()));
 
   admin.put('/settings', async (req, res) => {
     await settings.save(await settings.check(req.body));
-    res.json({ settings: await settings.view() });
+    res.json(await settingsPage());
   });
 
   admin.post('/test-code', async (req, res) => {
@@ -476,29 +490,79 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
 
   // -- SAP --
 
-  const sapChoice = (from) => ({ date: readDate(from.date), plant: text(from.plant, 'Plant', { max: 10 }), again: [true, 'true'].includes(from.again) });
-
-  // What the file would hold, and which orders SAP would refuse.
-  admin.get('/sap', async (req, res) => {
-    const { ready, incomplete, already } = await sapOrders(db, settings.values, sapChoice(req.query));
-    res.json({ orders: ready.length, lines: ready.reduce((sum, order) => sum + order.lines.length, 0), incomplete, already });
+  const readSource = (value) => {
+    if (!Object.hasOwn(SOURCES, value ?? '')) throw new HttpError('FORM-07', 'Choose what kind of orders these are.');
+    return value;
+  };
+  const readUpload = (value) => {
+    if (typeof value !== 'string' || !UUID.test(value)) throw new HttpError('UPL-09', 'That upload doesn’t exist.');
+    return value;
+  };
+  /** Which orders: one delivery day's, or one upload's. `file` is BrandBridge's ('focused') or the Nilgiris one ('other'). */
+  const sapChoice = (from) => ({
+    ...(from.upload ? { upload: readUpload(from.upload) } : { date: readDate(from.date) }),
+    source: from.source ? readSource(from.source) : '',
+    plant: text(from.plant, 'Plant', { max: 10 }), again: [true, 'true'].includes(from.again), file: from.file === 'other' ? 'other' : 'focused',
   });
 
-  // Makes the file, and notes which orders are in it, so none is entered in SAP twice.
+  // What each file would hold, and which orders SAP would refuse.
+  admin.get('/sap', async (req, res) => {
+    const about = async (file) => {
+      const { ready, incomplete, already } = await sapOrders(db, settings.values, { ...sapChoice(req.query), file });
+      return { orders: ready.length, lines: ready.reduce((sum, order) => sum + order.lines.length, 0), incomplete, already };
+    };
+    const [focused, other] = [await about('focused'), await about('other')];
+    // There's only one file until focused MCs are chosen in Settings.
+    res.json({ ...focused, ...(isSplit(settings.values) || other.orders || other.already ? { other } : {}) });
+  });
+
+  // Makes one file, and notes which lines are in it, so none is entered in SAP twice.
   admin.post('/sap', async (req, res) => {
     const choice = sapChoice(req.body);
     const { ready } = await sapOrders(db, settings.values, choice);
-    const stamp = `${new Date().toISOString()} ${randomUUID()}`;
     // Two people downloading at the same moment each get different orders.
-    if (ready.length) {
-      await db.run(`UPDATE orders SET sap_at = ? WHERE id IN (${marks(ready)}) ${choice.again ? '' : `AND sap_at = ''`}`, [stamp, ...ready.map((order) => order.id)]);
-    }
-    const mine = new Set((await db.all('SELECT id FROM orders WHERE sap_at = ?', [stamp])).map((order) => order.id));
-    const orders = ready.filter((order) => mine.has(order.id));
+    const orders = await claimForSap(db, ready, choice);
     if (!orders.length) throw new HttpError('ORD-14', 'There are no new orders to put in the file.');
-    res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').attachment(`sap-orders-${choice.date}.xlsx`)
-      .send(sapFile(orders, settings.values));
+    sendXlsx(res, `sap-orders-${choice.file === 'other' ? 'nilgiris-' : ''}${choice.date ?? orders[0].day}.xlsx`, sapFile(orders, settings.values, choice.file));
   });
+
+  // -- Uploading SFA, chain outlet and franchise orders --
+
+  const TEMPLATES = {
+    chain: () => [['PO number', 'PO date', 'PO expiry date', 'SO name', 'Store code', 'Store name', 'SKU code', 'Product', 'Quantity']],
+    store: async () => [['SKU code', 'Product', 'Pack size', 'Quantity'], ...(await db.all(
+      `SELECT sku, sap_sku, name, pack_size FROM products WHERE active = 1 ORDER BY category = '', category COLLATE NOCASE, name COLLATE NOCASE`))
+      .map((p) => [p.sap_sku || p.sku, p.name, p.pack_size, ''])],
+  };
+
+  admin.get('/uploads', async (req, res) => res.json({ uploads: await uploads.recent() }));
+
+  admin.get('/uploads/template', async (req, res) => {
+    if (!Object.hasOwn(TEMPLATES, req.query.source ?? '')) throw new HttpError('FORM-07', 'Choose what kind of orders these are.');
+    sendXlsx(res, `${req.query.source === 'chain' ? 'chain-orders' : 'store-order'}.xlsx`, toXlsx(await TEMPLATES[req.query.source](), 'Orders'));
+  });
+
+  // The file is sent as it is. Without `save` this only says what's in it, and nothing is kept.
+  admin.post('/uploads', express.raw({ type: 'application/octet-stream', limit: '5mb' }), async (req, res) => {
+    const { query } = req;
+    const now = timeNow();
+    const upload = {
+      bytes: Buffer.isBuffer(req.body) ? req.body : null,
+      source: readSource(query.source),
+      today: localDate(now),
+      form: {
+        delivery: chosenDelivery({ placed_by: req.staff.name }, query.delivery || undefined),
+        retailer: query.retailer ? id(query.retailer) : 0,
+        reference: text(query.reference, 'PO number', { max: 35 }),
+        expiry: query.expiry ? readDate(query.expiry) : '',
+        so: text(query.so, 'SO name', { max: 60 }),
+      },
+    };
+    if (query.save !== 'true') return res.json(await uploads.check(upload));
+    res.status(201).json(await uploads.save({ ...upload, now, by: req.staff.name, name: text(query.name, 'File name', { max: 200 }), expect: Number(query.expect) }));
+  });
+
+  admin.post('/uploads/:id/cancel', async (req, res) => res.json(await uploads.cancel(readUpload(req.params.id))));
 
   // -- Orders --
 
@@ -509,6 +573,8 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
     if (query.to) { where.push('order_date <= ?'); args.push(readDate(query.to)); }
     if (query.delivery) { where.push('delivery_date = ?'); args.push(readDate(query.delivery)); }
     if (query.retailer) { where.push('retailer_id = ?'); args.push(id(query.retailer)); }
+    if (query.source) { where.push('source = ?'); args.push(readSource(query.source)); }
+    if (query.upload) { where.push('upload_id = ?'); args.push(readUpload(query.upload)); }
     if (query.status) {
       if (!isStatus(query.status)) throw new HttpError('ORD-09', 'That order step doesn’t exist any more. Reload the page.');
       where.push('status = ?');
@@ -520,11 +586,14 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
     return { where, args };
   }
 
+  // An order placed before its store had an SO name shows the one added since.
+  const ORDER = `orders.*, COALESCE(NULLIF(orders.so_name, ''), (SELECT so_name FROM retailers WHERE id = orders.retailer_id), '') AS so`;
+
   admin.get('/orders', async (req, res) => {
     const { where, args } = orderFilter(req.query);
     if (req.query.before) { where.push('id < ?'); args.push(id(req.query.before)); }
     const rows = await db.all(
-      `SELECT * FROM orders WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ${PAGE + 1}`, args);
+      `SELECT ${ORDER} FROM orders WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ${PAGE + 1}`, args);
     res.json({ orders: await withDetails(rows.slice(0, PAGE)), more: rows.length > PAGE });
   });
 
@@ -534,19 +603,22 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
       // An order placed before its SAP codes were known shows the ones added since.
       `SELECT o.number, o.order_date, o.delivery_date, o.placed_by, COALESCE(NULLIF(o.plant, ''), r.plant, '') AS plant, o.retailer_name, o.status, o.note, i.sku, i.name, i.brand, i.pack_size, i.mrp, i.unit, i.qty,
               COALESCE(NULLIF(i.sap_sku, ''), p.sap_sku, '') AS sap_sku,
-              COALESCE(NULLIF(o.customer_code, ''), r.customer_code, '') AS customer_code
+              COALESCE(NULLIF(o.customer_code, ''), r.customer_code, '') AS customer_code,
+              o.source, o.reference, o.po_expiry, COALESCE(NULLIF(o.so_name, ''), r.so_name, '') AS so_name, COALESCE(NULLIF(i.category, ''), p.category, '') AS category
        FROM (SELECT * FROM orders WHERE ${where.join(' AND ')}) o JOIN order_items i ON i.order_id = o.id
        LEFT JOIN products p ON p.id = i.product_id LEFT JOIN retailers r ON r.id = o.retailer_id
        ORDER BY o.id, i.id`, args);
     sendCsv(res, 'orders.csv', [
-      ['Order', 'Date', 'Customer code', 'Retailer', 'Status', 'SAP SKU ID', 'SKU', 'Product', 'Brand', 'Pack size', 'MRP', 'Quantity', 'Unit', 'Note', 'Delivery date', 'Plant', 'Placed by'],
+      ['Order', 'Date', 'Customer code', 'Retailer', 'Status', 'SAP SKU ID', 'SKU', 'Product', 'Brand', 'Pack size', 'MRP', 'Quantity', 'Unit', 'Note', 'Delivery date', 'Plant', 'Placed by',
+        'Order type', 'SO name', 'PO or SFA number', 'PO expiry date', 'MC'],
       ...rows.map((r) => [r.number, r.order_date, r.customer_code, r.retailer_name, statusLabel(r.status), r.sap_sku, r.sku, r.name,
-        r.brand, r.pack_size, r.mrp ?? '', r.qty, r.unit, r.note, r.delivery_date, r.plant, r.placed_by]),
+        r.brand, r.pack_size, r.mrp ?? '', r.qty, r.unit, r.note, r.delivery_date, r.plant, r.placed_by,
+        SOURCES[r.source]?.label ?? '', r.so_name, r.reference, r.po_expiry, r.category]),
     ]);
   });
 
   async function sendOrder(res, orderId) {
-    const order = await db.get('SELECT * FROM orders WHERE id = ?', [orderId]);
+    const order = await db.get(`SELECT ${ORDER} FROM orders WHERE id = ?`, [orderId]);
     if (!order) throw new HttpError('ORD-08', 'That order doesn’t exist.');
     res.json({ order: (await withDetails([order]))[0] });
   }
@@ -826,6 +898,14 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
     }
     return plant;
   }
+  /** Only franchise stores sign in. Chain outlets and SFA stores are here so that uploaded orders can find them. */
+  const TYPES = { franchise: 'Franchise', chain: 'Chain', sfa: 'SFA' };
+  function readType(value) {
+    const type = lower(text(value, 'Store type', { max: 30 }) || 'franchise').replace(/ (store|outlet)s?$/, '');
+    if (!Object.hasOwn(TYPES, type)) throw new HttpError('SHOP-10', 'Store type must be Franchise, Chain or SFA.');
+    return type;
+  }
+  const readSo = (value) => text(value, 'SO name', { max: 60 }).replace(/\s+/g, ' ');
   const readRetailer = (body, current) => {
     const username = readUsername(body.username);
     const customerCode = text(body.customer_code, 'Ship-to party', { max: 40 });
@@ -845,6 +925,10 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
       sold_to: soldTo === customerCode ? '' : soldTo,
       plant: readPlant(body.plant, current?.plant),
       cutoff: timeOfDay(body.cutoff, 'Cut-off time'),
+      type: readType(body.type),
+      so_name: readSo(body.so_name),
+      sfa_code: text(body.sfa_code, 'SFA store code', { max: 40 }),
+      nilgiris_plant: text(body.nilgiris_plant, 'Nilgiris plant code', { max: 10 }),
       address: text(body.address, 'Address', { max: 300, multiline: true }),
     };
   };
@@ -853,7 +937,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
     if (password.length < 6) throw new HttpError('SHOP-05', 'Password must be at least 6 characters.');
     return password;
   };
-  const RETAILER_FIELDS = ['name', 'customer_code', 'sold_to', 'plant', 'cutoff', 'username', 'email', 'phone', 'address'];
+  const RETAILER_FIELDS = ['name', 'customer_code', 'sold_to', 'plant', 'cutoff', 'username', 'email', 'phone', 'address', 'type', 'so_name', 'sfa_code', 'nilgiris_plant'];
   const retailerValues = (r) => RETAILER_FIELDS.map((field) => r[field]);
   const insertRetailer = (r, passwordHash) => ({
     sql: `INSERT INTO retailers (${RETAILER_FIELDS.join(', ')}, password_hash, active) VALUES (${marks(RETAILER_FIELDS)}, ?, ?)`,
@@ -867,6 +951,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
   const signOutEverywhere = (retailerId) => ({ sql: 'DELETE FROM sessions WHERE retailer_id = ?', args: [retailerId] });
   const retailerTaken = (r) => (problem) => (problem.includes('customer_code')
     ? new HttpError('SHOP-02', `Customer code ${r.customer_code} is already used by another retailer.`)
+    : problem.includes('sfa_code') ? new HttpError('SHOP-09', `SFA store code ${r.sfa_code} is already used by another retailer.`)
     : new HttpError('SHOP-01', `Username ${r.username} is already used by another retailer.`));
 
   /** A username for a retailer who wasn't given one: the customer code, or else the name. */
@@ -878,16 +963,16 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
     return username;
   }
   /** Whether a one-time code can reach this retailer, so they can do without a password. */
-  function canGetCodes({ email, phone }) {
+  function canGetCodes({ email, phone, type }) {
     const ways = codes.ways();
-    return Boolean((ways.email && email) || (ways.sms && phone));
+    return type === 'franchise' && Boolean((ways.email && email) || (ways.sms && phone));
   }
 
   admin.get('/retailers', async (req, res) => {
     // The warehouse only needs the names, to filter orders by.
     if (req.staff.role === 'warehouse') return res.json({ retailers: await db.all('SELECT id, name, customer_code, active FROM retailers ORDER BY active DESC, name COLLATE NOCASE') });
     res.json({ signIn: codes.ways(), retailers: await db.all(
-      `SELECT id, name, customer_code, sold_to, plant, cutoff, username, email, phone, address, active, password_hash != '' AS has_password
+      `SELECT id, ${RETAILER_FIELDS.join(', ')}, active, password_hash != '' AS has_password
        FROM retailers ORDER BY active DESC, name COLLATE NOCASE`) });
   });
 
@@ -895,15 +980,17 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
   admin.get('/retailers.csv', async (req, res) => {
     const retailers = await db.all('SELECT * FROM retailers ORDER BY name COLLATE NOCASE');
     sendCsv(res, 'retailers.csv', [
-      ['Name', 'Customer code', 'Username', 'Email', 'Phone', 'Address', 'Active', 'Sold-to party', 'Plant code', 'Cut-off time'],
-      ...retailers.map((r) => [r.name, r.customer_code, r.username, r.email, r.phone, r.address, r.active ? 'Yes' : 'No', r.sold_to, r.plant, r.cutoff]),
+      ['Name', 'Customer code', 'Username', 'Email', 'Phone', 'Address', 'Active', 'Sold-to party', 'Plant code', 'Cut-off time',
+        'Store type', 'SO name', 'SFA store code', 'Nilgiris plant code'],
+      ...retailers.map((r) => [r.name, r.customer_code, r.username, r.email, r.phone, r.address, r.active ? 'Yes' : 'No', r.sold_to, r.plant, r.cutoff,
+        TYPES[r.type], r.so_name, r.sfa_code, r.nilgiris_plant]),
     ]);
   });
 
   admin.post('/retailers', async (req, res) => {
     const taken = new Set((await db.all('SELECT username FROM retailers')).map((r) => lower(r.username)));
     const r = readRetailer({ ...req.body, username: req.body.username || makeUsername(req.body, taken) });
-    if (!req.body.password && !canGetCodes(r)) {
+    if (r.type === 'franchise' && !req.body.password && !canGetCodes(r)) {
       throw new HttpError('SHOP-06', 'Add a password. A sign-in code can’t be sent to this retailer yet.');
     }
     const passwordHash = req.body.password ? await hashPassword(readPassword(req.body.password)) : '';
@@ -915,7 +1002,8 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
     const retailerId = id(req.params.id);
     const now = await db.get('SELECT * FROM retailers WHERE id = ?', [retailerId]);
     if (!now) throw new HttpError('SHOP-03', 'That retailer doesn’t exist any more. Someone may have deleted them.');
-    const r = readRetailer({ sold_to: now.sold_to, plant: now.plant, cutoff: now.cutoff, ...req.body }, now);
+    // A page opened before a detail was added here doesn't send it, so it stays as it is.
+    const r = readRetailer({ ...Object.fromEntries(['sold_to', 'plant', 'cutoff', 'type', 'so_name', 'sfa_code', 'nilgiris_plant'].map((field) => [field, now[field]])), ...req.body }, now);
     const active = req.body.active !== false;
     const passwordHash = req.body.password ? await hashPassword(readPassword(req.body.password)) : null;
     checkUnchanged(now, req.body.was, [...RETAILER_FIELDS, 'active'], 'SHOP-07',
@@ -923,9 +1011,67 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
     await savingUnique(retailerTaken(r), () => db.batch([
       updateRetailer(r, passwordHash, active ? 1 : 0, retailerId),
       // A new password, or blocking the retailer, signs out every phone and computer they use.
-      ...(passwordHash || !active ? [signOutEverywhere(retailerId)] : []),
+      ...(passwordHash || !active || r.type !== now.type ? [signOutEverywhere(retailerId)] : []),
     ]));
     res.json({ username: r.username });
+  });
+
+  // -- Which sales officer (SO) looks after which store --
+
+  // One store, straight from the list.
+  admin.patch('/retailers/:id', async (req, res) => {
+    const retailerId = id(req.params.id);
+    const soName = readSo(req.body.so_name);
+    const { rowsAffected } = await db.run('UPDATE retailers SET so_name = ? WHERE id = ? AND so_name = COALESCE(?, so_name)',
+      [soName, retailerId, typeof req.body.was === 'string' ? req.body.was : null]);
+    if (!rowsAffected) {
+      const now = await db.get('SELECT so_name FROM retailers WHERE id = ?', [retailerId]);
+      if (!now) throw new HttpError('SHOP-03', 'That retailer doesn’t exist any more. Someone may have deleted them.');
+      if (now.so_name !== soName) throw new HttpError('SHOP-07', `Someone else has just changed this to ${now.so_name || 'no SO'}. Change it again if you need to.`, { so_name: now.so_name });
+    }
+    res.json({ so_name: soName });
+  });
+
+  admin.get('/so.csv', async (req, res) => {
+    const retailers = await db.all('SELECT * FROM retailers ORDER BY name COLLATE NOCASE');
+    sendCsv(res, 'store-and-so.csv', [
+      ['Customer code', 'SFA store code', 'Store name', 'Store type', 'SO name'],
+      ...retailers.map((r) => [r.customer_code, r.sfa_code, r.name, TYPES[r.type], r.so_name]),
+    ]);
+  });
+
+  // Fills in the SO for stores that are already here. It never adds a store, so a mistyped code can't make one.
+  admin.post('/so/import', async (req, res) => {
+    const rows = await db.all('SELECT * FROM retailers');
+    const byCode = byField(rows, 'customer_code');
+    const bySfa = byField(rows, 'sfa_code');
+    const byName = Map.groupBy(rows, (row) => sameName(row.name));
+    const matched = new Set();
+    const list = readTable({
+      table: req.body.table,
+      headings: {
+        so_name: ['so name', 'so', 'sales officer', 'sales officer name', 'executive name'],
+        customer_code: ['customer code', 'ship to party', 'ship to', 'store code', 'sap code', 'sap customer code', 'code'],
+        sfa_code: ['sfa store code', 'sfa code'],
+        name: ['store name', 'store', 'name', 'entity name', 'retailer', 'retailer name', 'outlet', 'outlet name', 'shop', 'shop name'],
+      },
+      required: ['so_name'],
+      unique: [],
+      read({ so_name: so, customer_code: code, sfa_code: sfa, name }) {
+        const said = [code || sfa, name].filter(Boolean).join(', ') || 'This row';
+        const named = byName.get(sameName(name)) ?? [];
+        const store = byCode.get(lower(code)) ?? bySfa.get(lower(sfa)) ?? (code || sfa || named.length > 1 ? undefined : named[0]);
+        if (!code && !sfa && named.length > 1) throw new HttpError('IMP-07', `${named.length} stores are called ${name}. Add their customer codes.`);
+        if (!store) throw new HttpError('IMP-13', `${said} isn’t under Retailers. Correct it, or add the store first.`);
+        if (matched.has(store.id)) throw new HttpError('IMP-04', `${store.name} appears twice in this list.`);
+        matched.add(store.id);
+        return { id: store.id, so_name: readSo(so) };
+      },
+    });
+    const given = list.filter((row) => row.so_name); // An empty cell leaves the store's SO as it is.
+    if (!given.length) throw new HttpError('IMP-05', 'No SO names are filled in.');
+    await db.batch(given.map((row) => ({ sql: 'UPDATE retailers SET so_name = ? WHERE id = ?', args: [row.so_name, row.id] })));
+    res.json({ count: given.length });
   });
 
   // Their orders stay, because each order keeps its own copy of the retailer's details.
@@ -944,6 +1090,7 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
     const { byOwn, bySap, find } = findByCodes({
       rows: await db.all('SELECT * FROM retailers'), own: 'username', sap: 'customer_code', matched,
     });
+    const bySfa = byField([...byOwn.values()], 'sfa_code');
     const taken = new Set(byOwn.keys());
     const list = readTable({
       table: req.body.table,
@@ -960,17 +1107,22 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
         phone: ['phone', 'phone number', 'phone no', 'mobile', 'mobile number', 'mobile no', 'contact number'],
         address: ['address'],
         active: ['active', 'access'],
+        type: ['store type', 'type', 'channel', 'outlet type'],
+        so_name: ['so name', 'so', 'sales officer', 'sales officer name', 'executive name'],
+        sfa_code: ['sfa store code', 'sfa code', 'sfa outlet code'],
+        nilgiris_plant: ['nilgiris plant code', 'nilgiris plant', 'nilgiris store plant code', 'store plant code'],
       },
       required: ['name', 'customer_code', 'username', 'ship_to', 'sold_to'],
-      unique: ['username', 'customer_code'],
+      unique: ['username', 'customer_code', 'sfa_code'],
       read(row) {
         // The ship-to party is what tells shops apart. A customer code beside a different one is the sold-to party.
         const code = row.ship_to || row.customer_code || row.sold_to;
         const cells = { ...row, customer_code: code, sold_to: row.sold_to || (row.customer_code !== code ? row.customer_code : '') };
         // Excel drops the zero from 09:30, and adds seconds.
         cells.cutoff = row.cutoff.replace(/^(\d:\d{2})/, '0$1').replace(/^(\d{2}:\d{2}):00$/, '$1');
-        const current = find([cells.username], cells.customer_code, cells.name);
-        const given = Object.fromEntries(['name', 'customer_code', 'sold_to', 'plant', 'cutoff', 'email', 'phone', 'address'].filter((name) => cells[name]).map((name) => [name, cells[name]]));
+        const sameSfa = !cells.username && !bySap.has(lower(cells.customer_code)) && bySfa.get(lower(cells.sfa_code));
+        const current = find([cells.username || sameSfa?.username], cells.customer_code, cells.name);
+        const given = Object.fromEntries(['name', 'customer_code', 'sold_to', 'plant', 'cutoff', 'email', 'phone', 'address', 'type', 'so_name', 'sfa_code', 'nilgiris_plant'].filter((name) => cells[name]).map((name) => [name, cells[name]]));
         const username = cells.username || current?.username || makeUsername(cells, taken);
         return {
           ...readRetailer({ ...current, ...given, username: current?.username ?? username }, current),
@@ -979,10 +1131,12 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
       },
     });
     for (const r of list) {
-      const owner = bySap.get(lower(r.customer_code));
-      if (owner && owner !== r.current && !matched.has(owner.id)) throw retailerTaken(r)('customer_code');
-      // Someone who can't be sent a code needs a password to get in.
-      if (!r.current && !r.password && !canGetCodes(r)) r.password = randomPassword();
+      for (const [stores, field] of [[bySap, 'customer_code'], [bySfa, 'sfa_code']]) {
+        const owner = stores.get(lower(r[field]));
+        if (owner && owner !== r.current && !matched.has(owner.id)) throw retailerTaken(r)(field);
+      }
+      // A franchise store that can't be sent a code needs a password to get in.
+      if (r.type === 'franchise' && !r.current && !r.password && !canGetCodes(r)) r.password = randomPassword();
     }
     // Scrambling passwords is slow on purpose, so a longer list could time out on a small server.
     if (list.filter((r) => r.password).length > 200) {
@@ -995,11 +1149,11 @@ export function createApp({ db, mailer, settings, makeSms, log = console, now: t
       if (!r.current) return [insertRetailer(r, passwordHash ?? '')];
       return [
         updateRetailer(r, passwordHash, r.active, r.current.id),
-        ...(passwordHash || r.active === 0 ? [signOutEverywhere(r.current.id)] : []),
+        ...(passwordHash || r.active === 0 || r.type !== r.current.type ? [signOutEverywhere(r.current.id)] : []),
       ];
     }));
-    const freed = list.filter((r) => r.current?.customer_code && r.current.customer_code !== r.customer_code)
-      .map((r) => ({ sql: `UPDATE retailers SET customer_code = '' WHERE id = ?`, args: [r.current.id] }));
+    const freed = ['customer_code', 'sfa_code'].flatMap((field) => list.filter((r) => r.current?.[field] && r.current[field] !== r[field])
+      .map((r) => ({ sql: `UPDATE retailers SET ${field} = '' WHERE id = ?`, args: [r.current.id] })));
     await savingUnique(() => new HttpError('IMP-10', 'Your retailers changed while importing. Import the list again.'), () => db.batch([...freed, ...statements.flat()]));
     const credentials = list.filter((r) => r.password).map(({ name, username, password }) => ({ name, username, password }))
       .sort((a, b) => a.name.localeCompare(b.name));

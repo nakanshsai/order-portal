@@ -10,7 +10,7 @@ const root = document.getElementById('app');
 const MAIL = { sent: 'Emailed', pending: 'Sending email', sending: 'Sending email', failed: 'Email failed', preview: 'Saved, not sent' };
 const MAIL_TONE = { sent: 'success', failed: 'failed', preview: 'muted' };
 const mailBadge = (status) => badge(MAIL_TONE[status] ?? 'info', MAIL[status]);
-const NO_FILTERS = { delivery: '', from: '', to: '', retailer: '', status: '', email: '' };
+const NO_FILTERS = { delivery: '', from: '', to: '', source: '', retailer: '', status: '', email: '', upload: '' };
 const filters = { ...NO_FILTERS };
 
 let businessName = '';
@@ -19,6 +19,7 @@ let account = { emailMode: '', failedEmails: 0, failedCodes: { count: 0, error: 
 let totalsDate = '';
 let totalsBy = 'order';
 let justSignedIn = false;
+let uploadKind = '';
 
 // ---- Shared pieces ----
 
@@ -26,7 +27,7 @@ let justSignedIn = false;
 const isAdmin = () => account.user.role === 'admin';
 const isSales = () => isAdmin() || account.user.role === 'sales';
 const ROLES = { sales: 'Sales manager', warehouse: 'Warehouse' };
-const PAGES = { orders: () => true, totals: () => true, products: isSales, retailers: isSales, emails: isAdmin, settings: isAdmin, help: isAdmin };
+const PAGES = { orders: () => true, upload: isSales, totals: () => true, products: isSales, sos: isSales, retailers: isSales, emails: isAdmin, settings: isAdmin, help: isAdmin };
 
 const warning = h('div', { role: 'status' });
 const codeMark = (code) => h('span', { class: 'error-code' }, code);
@@ -58,7 +59,7 @@ function layout(current, ...content) {
     h('header', { class: 'top' }, h('div', { class: 'top-inner' },
       h('a', { class: 'brand', href: '#orders' }, logo(businessName)),
       h('nav', { 'aria-label': 'Main' },
-        link('orders', 'Orders'), link('totals', 'Totals'), link('products', 'Products'), link('retailers', 'Retailers'), link('emails', 'Emails')),
+        link('orders', 'Orders'), link('upload', 'Upload'), link('totals', 'Totals'), link('products', 'Products'), link('retailers', 'Retailers'), link('emails', 'Emails')),
       h('div', { class: 'who' },
         !isAdmin() && h('span', {}, account.user.name),
         isAdmin() && h('a', { class: 'text-button', href: '#help', 'aria-current': current === 'help' && 'page' }, 'Help'),
@@ -247,7 +248,7 @@ function chooseShop(retailers) {
     h('div', { class: 'actions' }, h('button', { class: 'button', type: 'button', onclick: () => dialog.close() }, 'Cancel'))), 'New order');
 }
 
-const SHOP_FIELDS = [['name', 3], ['customer_code', 2], ['sold_to', 2], ['username', 2], ['email', 1], ['phone', 1], ['address', 1]];
+const SHOP_FIELDS = [['name', 3], ['customer_code', 2], ['sold_to', 2], ['sfa_code', 2], ['so_name', 1], ['username', 2], ['email', 1], ['phone', 1], ['address', 1]];
 const XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const saveFile = (blob, name) => {
   const link = h('a', { href: URL.createObjectURL(blob), download: name });
@@ -255,46 +256,59 @@ const saveFile = (blob, name) => {
   setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
 };
 
-/** Downloads one delivery day's orders in SAP's upload format, and says which ones SAP would refuse. */
-function sapDialog() {
+/**
+ * Downloads orders in SAP's upload format, and says which ones SAP would refuse: one delivery day's,
+ * or one upload's. Once focused MCs are chosen in Settings there are two files, each with its own button.
+ */
+function sapDialog(upload) {
   const day = input('date', filters.delivery || account.nextDelivery, { type: 'date', required: true, onchange: () => check() });
+  const source = h('select', { id: 'f-source', name: 'source', onchange: () => check() }, option('', 'All orders'), Object.entries(KINDS).map(([key, { title }]) => option(key, title)));
   const plant = plantBox('', 'All plants', () => check());
   const again = h('input', { type: 'checkbox', onchange: () => check() });
-  const state = h('div', { class: 'sap-state', role: 'status' });
   const error = h('p', { class: 'error', role: 'alert' });
-  const choice = () => ({ date: day.value, plant: plant.value.trim(), again: again.checked });
+  const files = h('div', { class: 'sap-files' });
+  const choice = () => ({ ...(upload ? { upload: upload.id } : { date: day.value, source: source.value, plant: plant.value.trim() }), again: again.checked });
   let latest = 0;
+
+  /** What one file holds, with its button. */
+  function filePart(file, title, { orders, lines, incomplete, already }) {
+    const button = h('button', { class: 'button primary', type: 'button', disabled: !orders, onclick: () => busy(button, async () => {
+      saveFile(await api('/admin/sap', { method: 'POST', body: { ...choice(), file }, file: XLSX }), `sap-orders-${file === 'other' ? 'nilgiris-' : ''}${upload ? upload.source : day.value}.xlsx`);
+      toast('SAP file downloaded. These orders won’t be in the next one.');
+      again.checked = false;
+      await check();
+    }, error) }, title ? `Download ${title} file` : 'Download SAP file');
+    return h('section', { class: 'sap-state' },
+      title && h('h3', {}, title, h('span', { class: 'sub' }, file === 'other' ? 'All other MCs, with the Nilgiris plant code' : 'Focused MCs, with the BrandBridge plant')),
+      h('p', {}, orders ? [h('b', {}, plural(orders, 'order')), ` with ${plural(lines, 'line')}, ready for SAP.`] : `No new orders are ready${upload ? '' : ' for this day'}.`,
+        already > 0 && !again.checked && ` ${plural(already, 'order')} already downloaded.`),
+      incomplete.length > 0 && h('div', { class: 'notice warning' },
+        h('p', {}, h('b', {}, `${plural(incomplete.length, 'order')} left out, because SAP needs more details:`)),
+        h('ul', {}, incomplete.slice(0, 50).map(({ number, name, missing }) => h('li', {}, `${number}, ${name}: ${missing.join('; ')}`))),
+        incomplete.length > 50 && h('p', {}, `And ${incomplete.length - 50} more.`),
+        h('p', {}, 'Add these under Products or Retailers, then download again.')),
+      button);
+  }
 
   async function check() {
     const turn = ++latest;
-    button.disabled = true;
+    for (const button of files.querySelectorAll('button')) button.disabled = true;
     error.replaceChildren();
-    if (!day.value) return;
+    if (!upload && !day.value) return;
     try {
-      const { orders, lines, incomplete, already } = await api(`/admin/sap?${new URLSearchParams(choice())}`);
+      const { other, ...focused } = await api(`/admin/sap?${new URLSearchParams(choice())}`);
       if (turn !== latest) return;
-      button.disabled = !orders;
-      state.replaceChildren(
-        h('p', {}, orders ? [h('b', {}, plural(orders, 'order')), ` with ${plural(lines, 'line')}, ready for SAP.`] : 'No new orders are ready for this day.',
-          already > 0 && !again.checked && ` ${plural(already, 'order')} already downloaded.`),
-        incomplete.length ? h('div', { class: 'notice warning' },
-          h('p', {}, h('b', {}, `${plural(incomplete.length, 'order')} left out, because SAP needs more details:`)),
-          h('ul', {}, incomplete.map(({ number, name, missing }) => h('li', {}, `${number}, ${name}: ${missing.join('; ')}`))),
-          h('p', {}, 'Add these under Products or Retailers, then download again.')) : '');
+      files.replaceChildren(filePart('focused', other && 'BrandBridge', focused), other ? filePart('other', 'Nilgiris', other) : '');
     } catch (thrown) {
       if (turn === latest) error.replaceChildren(problemText(thrown instanceof ApiError ? thrown : await crashed(thrown)));
     }
   }
 
-  const button = h('button', { class: 'button primary', type: 'button', onclick: () => busy(button, async () => {
-    saveFile(await api('/admin/sap', { method: 'POST', body: choice(), file: XLSX }), `sap-orders-${day.value}.xlsx`);
-    toast('SAP file downloaded. These orders won’t be in the next one.');
-    again.checked = false;
-  }, error).then(check) }, 'Download SAP file');
-  const dialog = openDialog(h('div', { class: 'sheet' }, h('h2', {}, 'Download orders for SAP'),
-    h('div', { class: 'pair' }, field('Delivery day', day), field('Plant', plant)),
-    h('label', { class: 'check' }, again, 'Include orders already downloaded'), state, error,
-    h('div', { class: 'actions' }, h('button', { class: 'button', type: 'button', onclick: () => dialog.close() }, 'Close'), button)), 'Download orders for SAP');
+  const title = upload ? `SAP files for ${upload.name || KINDS[upload.source].title}` : 'Download orders for SAP';
+  const dialog = openDialog(h('div', { class: 'sheet' }, h('h2', {}, title),
+    !upload && [h('div', { class: 'pair' }, field('Delivery day', day), field('Orders from', source)), field('BrandBridge plant', plant)],
+    h('label', { class: 'check' }, again, 'Include orders already downloaded'), h('div', { role: 'status' }, files), error,
+    h('div', { class: 'actions' }, h('button', { class: 'button', type: 'button', onclick: () => dialog.close() }, 'Close'))), title);
   dialog.addEventListener('close', () => route());
   check();
 }
@@ -308,6 +322,15 @@ function plantBox(value, none, onchange) {
 }
 
 // ---- Orders ----
+
+/** Where an order came from: its PO or SFA order number, and the sales officer (SO). */
+const origin = ({ source, reference, so, po_expiry: expiry }, full) => [
+  source !== 'store' && !reference && KINDS[source]?.title.replace(/s$/, ''),
+  reference && `${source === 'sfa' ? 'SFA order' : 'PO'} ${reference}`,
+  expiry && full && `PO expires ${formatDay(expiry)}`, so && `SO ${so}`].filter(Boolean).join(', ');
+
+/** Whether all of an order has gone to SAP, or only the lines for one of the two files. */
+const inSap = ({ sap_at: at, items }) => at && (items.some((item) => item.sap_to) && items.some((item) => !item.sap_to) ? 'Partly in a SAP file' : 'In a SAP file');
 
 const query = (extra = {}) =>
   new URLSearchParams(Object.entries({ ...filters, ...extra }).filter(([, value]) => value)).toString();
@@ -342,8 +365,8 @@ async function showOrders() {
     return select;
   }
 
-  const mailState = ({ emails }) => [
-    emails.order ? mailBadge(emails.order.status) : badge('neutral', 'Not emailed'),
+  const mailState = ({ emails, upload_id: uploaded }) => [
+    uploaded && !emails.order ? badge('neutral', 'Uploaded') : emails.order ? mailBadge(emails.order.status) : badge('neutral', 'Not emailed'),
     emails.copy?.status === 'failed' && h('span', { class: 'sub' }, 'Retailer’s copy failed'),
   ];
 
@@ -356,7 +379,8 @@ async function showOrders() {
       h('td', { class: 'wide' }, h('b', {}, order.retailer_name),
         h('span', { class: 'sub' }, order.items.slice(0, 4).map((i) => `${i.name} ${i.qty}`).join(', '),
           order.items.length > 4 && ` and ${order.items.length - 4} more`),
-        (order.placed_by || order.sap_at) && h('span', { class: 'sub' }, [order.placed_by && `Placed by ${order.placed_by}`, order.sap_at && 'In a SAP file'].filter(Boolean).join('. '))),
+        origin(order) && h('span', { class: 'sub' }, origin(order)),
+        (order.placed_by || order.sap_at) && h('span', { class: 'sub' }, [order.placed_by && `${order.upload_id ? 'Uploaded' : 'Placed'} by ${order.placed_by}`, inSap(order)].filter(Boolean).join('. '))),
       mail,
       h('td', { class: 'last' }, statusSelect(order)));
     row.dataset.id = order.id;
@@ -388,12 +412,13 @@ async function showOrders() {
       h('div', { class: 'slip-head' }, h('h2', {}, order.retailer_name), h('p', { class: 'serial' }, String(order.number))),
       h('p', { class: 'slip-meta' }, `${formatDate(order.created_at)}, ${formatTime(order.created_at)}`),
       h('p', { class: 'slip-delivery' }, [order.delivery_date && `Delivery on ${formatDay(order.delivery_date)}`, order.plant && `plant ${order.plant}`,
-        order.placed_by && `placed by ${order.placed_by}`, order.sap_at && `in the SAP file of ${formatDate(order.sap_at.split(' ')[0])}, ${formatTime(order.sap_at.split(' ')[0])}`].filter(Boolean).join(', ')),
+        order.placed_by && `${order.upload_id ? 'uploaded' : 'placed'} by ${order.placed_by}`, order.sap_at && `${inSap(order) === 'Partly in a SAP file' ? 'partly ' : ''}in the SAP file of ${formatDate(order.sap_at.split(' ')[0])}, ${formatTime(order.sap_at.split(' ')[0])}`].filter(Boolean).join(', ')),
+      origin(order, true) && h('p', {}, origin(order, true)),
       (order.customer_code || order.retailer_phone || order.retailer_address) && h('p', {},
         [order.customer_code && `Ship-to party ${order.customer_code}`, order.retailer_phone, order.retailer_address].filter(Boolean).join(', ')),
       slipLines(order.items, { detailed: true }), slipTotals(order.items),
       order.note && h('p', { class: 'slip-note' }, order.note),
-      h('ul', { class: 'mail-list' }, mailLine('order', 'Email to you'), mailLine('copy', 'Copy to retailer')),
+      (!order.upload_id || order.emails.order) && h('ul', { class: 'mail-list' }, mailLine('order', 'Email to you'), mailLine('copy', 'Copy to retailer')),
       error,
       h('div', { class: 'actions' },
         h('button', { class: 'button primary', type: 'button', onclick: () => dialog.close() }, 'Close'))), `Order ${order.number}`);
@@ -429,18 +454,240 @@ async function showOrders() {
   grid.querySelector('tbody').replaceWith(list);
   layout('orders',
     h('div', { class: 'page-head' }, h('h1', {}, 'Orders'), h('div', { class: 'actions' }, csv,
-      h('button', { class: 'button', type: 'button', onclick: sapDialog }, 'Download for SAP'),
+      h('button', { class: 'button', type: 'button', onclick: () => sapDialog() }, 'Download for SAP'),
       isSales() && h('button', { class: 'button primary', type: 'button', onclick: () => chooseShop(retailers) }, 'New order'))),
     account.emailMode === 'preview' && isAdmin() && h('p', { class: 'notice warning' }, 'Emails aren’t being sent yet. You can read each one on the ', h('a', { href: '#emails' }, 'Emails page'), ', and turn sending on in ', h('a', { href: '#settings' }, 'Settings'), '.'),
+    filters.upload && h('p', { class: 'notice info alert' }, 'Showing the orders from one upload.',
+      h('button', { class: 'button', type: 'button', onclick: () => { filters.upload = ''; route(); } }, 'Show all orders')),
     h('div', { class: 'filters' },
       filter('delivery', 'Delivery day', h('input', { type: 'date', value: filters.delivery })),
       filter('from', 'Placed from', h('input', { type: 'date', value: filters.from })),
       filter('to', 'Placed to', h('input', { type: 'date', value: filters.to })),
+      filter('source', 'Orders from', h('select', { value: filters.source }, option('', 'All'), Object.entries(KINDS).map(([key, { title }]) => option(key, title)))),
       filter('retailer', 'Retailer', h('select', { value: filters.retailer }, option('', 'All retailers'), retailers.map((r) => option(String(r.id), r.name)))),
       filter('status', 'Status', h('select', { value: filters.status }, option('', 'Any status'), Object.entries(STATUS).map(([v, l]) => option(v, l)))),
       filter('email', 'Email', h('select', { value: filters.email }, option('', 'Any'), option('failed', 'Failed')))),
     grid, empty, more);
   draw(first, false);
+}
+
+// ---- Uploading orders ----
+
+/** The three kinds of orders. `type` is which stores they come from. */
+const KINDS = {
+  sfa: {
+    title: 'SFA orders', type: 'sfa', about: 'The order report from the SFA app, as it downloads. It already has the SO name on each order.',
+    wants: 'Upload the report as .xlsx or .csv, without changing it. Orders cancelled in SFA are left out, and orders uploaded before aren’t added twice.',
+  },
+  chain: {
+    title: 'Chain outlet orders', type: 'chain', about: 'Orders from chain outlets in an Excel sheet, with PO number, PO expiry date and SO name.', template: 'chain-orders.xlsx',
+    wants: 'One sheet can hold many POs for many outlets. They’re numbered in the order they come in the sheet.',
+  },
+  store: {
+    title: 'Franchise store orders', type: 'franchise', about: 'Stores place these on the portal themselves. Upload a sheet only for a store that sent you one.', template: 'store-order.xlsx',
+    wants: 'Orders placed on the portal are already under Orders, with the SO from the Store and SO list.',
+  },
+};
+const TYPES = { franchise: 'Franchise store', chain: 'Chain outlet', sfa: 'SFA store' };
+const BIGGEST = 5_000_000;
+
+async function showUpload() {
+  const [{ uploads }, { retailers }] = await Promise.all([api('/admin/uploads'), api('/admin/retailers')]);
+  const panel = h('div', { class: 'upload-panel' });
+
+  const cards = Object.entries(KINDS).map(([key, { title, about }]) => h('button', {
+    class: 'upload-card', type: 'button', 'aria-pressed': 'false', onclick: () => { startAgain(); choose(key); },
+  }, h('b', {}, title), h('span', {}, about)));
+  function choose(key) {
+    uploadKind = key;
+    cards.forEach((card, index) => card.setAttribute('aria-pressed', String(Object.keys(KINDS)[index] === key)));
+    drawForm(key);
+  }
+  /** The last upload's message goes once someone starts on the next one. */
+  const startAgain = () => root.querySelector('.just-saved')?.remove();
+
+  function drawForm(source) {
+    const kind = KINDS[source];
+    const error = h('p', { class: 'error', role: 'alert' });
+    const result = h('div', { class: 'upload-result' });
+    const shops = retailers.filter((r) => r.active && r.type === kind.type);
+    const file = h('input', { id: 'f-file', type: 'file', required: true, accept: '.xlsx,.xls,.csv,.txt' });
+    const button = h('button', { class: 'button primary', type: 'submit' }, 'Check file');
+    const template = h('button', { class: 'text-button', type: 'button', onclick: () => busy(template, async () =>
+      saveFile(await api(`/admin/uploads/template?source=${source}`, { file: XLSX }), kind.template), error) }, 'Download an empty sheet to fill in');
+    const store = h('select', { id: 'f-retailer', name: 'retailer' }, option('', 'As in the sheet'), shops.map((r) => option(String(r.id), [r.name, r.customer_code].filter(Boolean).join(', '))));
+
+    const form = h('form', {
+      oninput: () => { startAgain(); result.replaceChildren(); }, // What was checked no longer fits what's chosen.
+      onsubmit: (event) => {
+        event.preventDefault();
+        busy(button, async () => {
+          const [chosen] = file.files;
+          if (chosen.size > BIGGEST) throw new ApiError('UPL-04', 'That file is too big. Upload fewer days or orders at a time.');
+          // Read once, so what's saved is what was checked, even if the file is changed in between.
+          const upload = await chosen.arrayBuffer().catch(() => { throw new ApiError('UPL-01', 'That file can’t be read. Close it in Excel, then choose it again.'); });
+          const chosenBy = { source, name: chosen.name, ...Object.fromEntries([...new FormData(form)].filter(([, value]) => typeof value === 'string' && value)) };
+          const send = (extra) => api(`/admin/uploads?${new URLSearchParams({ ...chosenBy, ...extra })}`, { method: 'POST', upload });
+          drawResult(result, kind, await send(), (expect) => send({ save: true, expect }));
+        }, error);
+      },
+    },
+    h('div', { class: 'pair' },
+      field('File', file, 'Excel (.xlsx) or CSV.'),
+      field('Delivery day', input('delivery', account.nextDelivery, { type: 'date', required: true, min: shiftDay(account.today, 1) }), 'For every order in the file.')),
+    source !== 'sfa' && [
+      h('p', { class: 'hint' }, 'Fill these in only if the sheet doesn’t have them:'),
+      h('div', { class: 'pair' }, field('Store', store), field('SO name', input('so', '', { maxlength: 60, placeholder: 'From the Store and SO list' }))),
+      h('div', { class: 'pair' }, field('PO number', input('reference', '', { maxlength: 35 })), field('PO expiry date', input('expiry', '', { type: 'date' })))],
+    error,
+    h('div', { class: 'actions' }, button, kind.template && template));
+
+    panel.replaceChildren(h('section', { class: 'settings-part' },
+      h('div', {}, h('h2', {}, kind.title), h('p', { class: 'hint' }, kind.wants),
+        source === 'store' && h('p', { class: 'hint' }, h('a', { href: '#sos' }, 'Open the Store and SO list'))),
+      form), result);
+  }
+
+  /** Everything found in the file, before anything is saved. */
+  function drawResult(result, kind, { orders, ready, newStores, newProducts, leftOut, cancelled, cancelledHere, sheets }, save) {
+    const count = (state) => orders.filter((order) => order.state === state).length;
+    const [here, held] = [count('here'), count('problem')];
+    const error = h('p', { class: 'error', role: 'alert' });
+    const button = h('button', { class: 'button primary', type: 'button', onclick: () => busy(button, async () => {
+      const saved = await save(ready);
+      await showUpload();
+      root.querySelector('.uploads').before(h('div', { class: 'notice success alert just-saved', role: 'status' },
+        h('p', {}, h('b', {}, `${plural(saved.count, 'order')} saved`), `, ${saved.first === saved.last ? `number ${saved.first}` : `numbers ${saved.first} to ${saved.last}`}.`),
+        h('div', { class: 'actions' },
+          h('button', { class: 'button', type: 'button', onclick: () => showOnly(saved.id) }, saved.count === 1 ? 'Show order' : 'Show orders'),
+          h('button', { class: 'button primary', type: 'button', onclick: () => sapDialog({ id: saved.id, source: uploadKind }) }, 'Download for SAP'))));
+      root.querySelector('.just-saved').scrollIntoView({ block: 'center' });
+    }, error) }, `Save ${plural(ready, 'order')}`);
+
+    /** What isn't in the portal yet, to copy. It pastes straight into the import, or into Excel to add more first. */
+    function missing(list, what, page, headings, row) {
+      if (!list.length) return '';
+      const one = list.length === 1;
+      const copy = copyButton(`Copy ${plural(list.length, what)}`, [headings, ...list.map(row)].map((cells) => cells.join('\t')).join('\n'));
+      copy.classList.remove('primary');
+      return h('div', { class: 'notice warning alert' },
+        h('p', {}, h('b', {}, `${plural(list.length, what)} in this file ${one ? 'isn’t' : 'aren’t'} under ${page} yet.`), ` If ${one ? 'it’s' : 'they’re'} right, copy ${one ? 'it' : 'them'} and paste into Import ${page.toLowerCase()}. Then check this file again.`), copy);
+    }
+    const shopHeadings = kind.type === 'sfa' ? ['Name', 'SFA store code', 'Store type', 'SO name', 'Ship-to party', 'Plant code'] : ['Name', 'Ship-to party', 'Store type', 'SO name', 'Plant code'];
+    const STATES = { ready: ['success', 'Ready'], here: ['muted', 'Here already'], problem: ['failed', 'Left out'] };
+    const order = { problem: 0, ready: 1, here: 2 };
+    const sorted = held ? [...orders].sort((a, b) => order[a.state] - order[b.state]) : orders;
+    const split = orders.some((o) => o.other || o.noMc);
+
+    result.replaceChildren(
+      h('h2', {}, 'What’s in this file'),
+      h('p', { class: 'summary' }, [`${plural(ready, 'order')} ready to save.`, here && `${here} here already.`, held && `${held} left out until ${held === 1 ? 'its problem is' : 'their problems are'} put right.`,
+        cancelled && `${cancelled} cancelled in SFA, so skipped.`, sheets.skipped.filter(Boolean).length > 0 && `Sheets without orders: ${sheets.skipped.join(', ')}.`].filter(Boolean).join(' ')),
+      cancelledHere.length ? h('div', { class: 'notice warning' }, `Cancelled in SFA after being uploaded: ${cancelledHere.map(({ number, reference }) => `${number} (SFA order ${reference})`).join(', ')}. Cancel ${cancelledHere.length === 1 ? 'it' : 'them'} under Orders too, if SAP hasn’t had ${cancelledHere.length === 1 ? 'it' : 'them'} yet.`) : '',
+      leftOut.length ? h('div', { class: 'notice warning' }, `There’s a quantity but no product in ${leftOut.slice(0, 5).join(', ')}${leftOut.length > 5 ? ` and ${leftOut.length - 5} more` : ''}. Totals are fine to leave out. Check that nothing else is missing.`) : '',
+      missing(newStores, 'store', 'Retailers', shopHeadings, ({ code, name, so }) => [name || code, code, TYPES[kind.type], so]),
+      missing(newProducts, 'product', 'Products', ['SAP SKU ID', 'Name', 'MC'], ({ code, name }) => [code, name, '']),
+      h('div', { class: 'actions' }, ready > 0 && button), error,
+      table(['Order', 'Store and SO', 'Quantity', 'What happens'], sorted.map((o) => h('tr', {},
+        h('td', { class: 'nowrap' }, h('b', {}, o.reference || 'No PO number'), h('span', { class: 'sub' }, formatDay(o.order_date)), o.po_expiry && h('span', { class: 'sub' }, `Expires ${formatDay(o.po_expiry)}`)),
+        h('td', { class: 'wide' }, h('b', {}, o.store || 'No store'), h('span', { class: 'sub' }, o.so ? `SO ${o.so}` : 'No SO name')),
+        h('td', { class: 'nowrap' }, o.state === 'problem' ? plural(o.lines, 'line') : [o.qty.toLocaleString('en-IN'), h('span', { class: 'sub' }, plural(o.products, 'product'))],
+          split && h('span', { class: 'sub' }, [o.focused && `${o.focused} BrandBridge`, o.other && `${o.other} Nilgiris`, o.noMc && `${o.noMc} without an MC`].filter(Boolean).join(', '))),
+        h('td', { class: 'wide' }, badge(...(o.changed ? ['warning', 'Here already, but different'] : STATES[o.state])),
+          o.number && h('span', { class: 'sub' }, `Order ${o.number}${o.changed ? '. The quantities in the file have changed since. Cancel that order first if this one should replace it.' : ''}`),
+          o.state === 'problem' && [...o.problems.slice(0, 6), ...(o.problems.length > 6 ? [`And ${o.problems.length - 6} more.`] : [])]
+            .map((problem, index, all) => h('span', { class: 'sub reason' }, `${problem} `, index === all.length - 1 && codeMark('UPL-06'))),
+          o.state !== 'here' && o.notes.map((note) => h('span', { class: 'sub note' }, note)))))));
+    result.querySelector('h2').tabIndex = -1;
+    result.querySelector('h2').focus();
+  }
+
+  const showOnly = (upload) => {
+    Object.assign(filters, NO_FILTERS, { upload });
+    location.hash = '#orders';
+  };
+  const cancelUpload = (upload) => formDialog({
+    title: `Cancel ${plural(upload.untouched, 'order')}?`, action: 'Cancel orders', danger: true,
+    fields: [h('p', {}, `This cancels the orders from ${upload.name || 'this upload'} that are still new and not in a SAP file.${upload.untouched < upload.orders ? ` The other ${upload.orders - upload.untouched} stay as they are.` : ''} You can upload the file again afterwards.`)],
+    save: async () => {
+      const { count } = await api(`/admin/uploads/${upload.id}/cancel`, { method: 'POST' });
+      return () => toast(`${plural(count, 'order')} cancelled.`);
+    },
+  });
+
+  layout('upload',
+    h('div', { class: 'page-head' }, h('h1', {}, 'Upload orders')),
+    h('p', { class: 'summary' }, 'Choose what you’re uploading. The file is checked first, and nothing is saved until you say so.'),
+    h('div', { class: 'upload-cards', role: 'group', 'aria-label': 'What to upload' }, cards),
+    panel,
+    h('section', { class: 'group uploads' }, h('h2', {}, 'Recent uploads'),
+      uploads.length ? table(['File', 'Orders', 'SAP', ''], uploads.map((u) => h('tr', {},
+        h('td', { class: 'wide' }, h('b', {}, KINDS[u.source].title), h('span', { class: 'sub' }, u.name), h('span', { class: 'sub' }, `${formatDate(u.created_at)}, ${formatTime(u.created_at)}, by ${u.saved_by}`)),
+        h('td', { class: 'nowrap' }, h('button', { class: 'text-button subject', type: 'button', onclick: () => showOnly(u.id) }, plural(u.orders, 'order')),
+          h('span', { class: 'sub' }, u.first === u.last ? `Number ${u.first}` : `${u.first} to ${u.last}`), h('span', { class: 'sub' }, `For ${formatDay(u.delivery_date)}`)),
+        h('td', {}, u.waiting ? badge('warning', `${plural(u.waiting, 'line')} to download`) : badge('success', 'All downloaded')),
+        h('td', { class: 'last wide' }, h('div', { class: 'actions' },
+          u.untouched > 0 && h('button', { class: 'text-button danger', type: 'button', onclick: () => cancelUpload(u) }, 'Cancel orders'),
+          h('button', { class: 'button', type: 'button', onclick: () => sapDialog(u) }, 'Download for SAP'))))))
+        : h('p', { class: 'empty' }, 'Nothing has been uploaded yet.')));
+  if (uploadKind) choose(uploadKind);
+}
+
+// ---- Which sales officer (SO) looks after which store ----
+
+async function showSos() {
+  const { retailers } = await api('/admin/retailers');
+  const names = () => [...new Set(retailers.map((r) => r.so_name).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  const known = h('datalist', { id: 'known-so' });
+  const summary = h('p', { class: 'summary' });
+  function count() {
+    const without = retailers.filter((r) => !r.so_name).length;
+    known.replaceChildren(...names().map((name) => h('option', { value: name })));
+    summary.textContent = `Every order a store places carries the SO name from this list. ${without ? `${without} of ${plural(retailers.length, 'store')} ${without === 1 ? 'has' : 'have'} no SO yet.` : 'Every store has one.'}`;
+  }
+
+  const rows = retailers.map((r) => {
+    const error = h('span', { class: 'error', role: 'alert' });
+    const box = input('so_name', r.so_name, { id: `so-${r.id}`, 'aria-label': `SO for ${r.name}`, maxlength: 60, list: 'known-so', placeholder: 'No SO yet', onchange: async () => {
+      if (box.value.trim() === r.so_name) return;
+      error.replaceChildren();
+      try {
+        ({ so_name: r.so_name } = await api(`/admin/retailers/${r.id}`, { method: 'PATCH', body: { so_name: box.value, was: r.so_name }, repeat: true }));
+        toast(r.so_name ? `${r.name} is now with ${r.so_name}.` : `${r.name} has no SO now.`);
+      } catch (thrown) {
+        const problem = thrown instanceof ApiError ? thrown : await crashed(thrown);
+        if (problem.status === 401) return showSignIn(signedOut());
+        if (problem.body.so_name !== undefined) r.so_name = problem.body.so_name; // What someone else has just made it.
+        error.replaceChildren(problemText(problem));
+      }
+      box.value = r.so_name;
+      count();
+    } });
+    return h('tr', { class: !r.active && 'off' },
+      h('td', { class: 'wide' }, h('b', {}, r.name), h('span', { class: 'sub' }, [TYPES[r.type], !r.active && 'blocked'].filter(Boolean).join(', '))),
+      h('td', { class: 'code' }, r.customer_code || h('span', { class: 'sub' }, 'No ship-to party yet'), r.sfa_code && h('span', { class: 'sub' }, `SFA ${r.sfa_code}`)),
+      h('td', { class: 'wide' }, box, error));
+  });
+
+  const importList = () => importDialog({
+    title: 'Import SO names',
+    intro: 'Copy your rows from Excel or Google Sheets, with their headings, and paste them here. Use Customer code (or Store name) and SO name. This only fills in the SO for stores that are already under Retailers.',
+    placeholder: 'Customer code, Store name, SO name\n100234, Sharma Stores, Ravi',
+    save: async (pasted) => {
+      const { count: changed } = await api('/admin/so/import', { method: 'POST', body: { table: pasted } });
+      return () => toast(`SO saved for ${plural(changed, 'store')}.`);
+    },
+  });
+
+  count();
+  layout('retailers',
+    h('div', { class: 'page-head' }, h('h1', {}, 'Store and SO'), h('div', { class: 'actions' },
+      h('a', { class: 'button', href: '#retailers' }, 'Back to retailers'),
+      retailers.length > 0 && downloadButton('Download list', () => '/admin/so.csv', 'store-and-so.csv'),
+      h('button', { class: 'button primary', type: 'button', onclick: importList }, 'Import SO names'))),
+    retailers.length ? [summary, known, searchBox('Search by store, code or SO', retailers, rows, { search: createSearch(retailers, [['name', 3], ['so_name', 3], ['customer_code', 2], ['sfa_code', 2]]) }),
+      table(['Store', 'Codes', 'SO name'], rows)]
+      : h('p', { class: 'empty' }, 'Add your stores under Retailers first.'));
 }
 
 // ---- Emails ----
@@ -656,8 +903,9 @@ async function showProducts() {
 // ---- Retailers ----
 
 /** The ways this retailer can sign in at the moment. */
-function waysIn({ email, phone, has_password: hasPassword }) {
+function waysIn({ email, phone, type, has_password: hasPassword }) {
   const { signIn } = account;
+  if (type !== 'franchise') return [];
   return [signIn.email && email && 'Code by email', signIn.sms && phone && 'Code by SMS', signIn.password && hasPassword && 'Password'].filter(Boolean);
 }
 
@@ -695,30 +943,48 @@ async function showRetailers() {
     // Once codes can be sent, a password is only a fallback.
     const optional = account.signIn.email || account.signIn.sms;
     const password = input('password', retailer || optional ? '' : randomPassword(), { required: !retailer && !optional, minlength: 6, maxlength: 80, autocapitalize: 'none', spellcheck: 'false' });
+    // How they sign in, which only franchise stores do.
+    const login = h('div', { class: 'group-fields' },
+      h('p', { class: 'hint' }, 'They can sign in with the email address or phone number. Order copies go to the email address.'),
+      field(retailer ? 'Username' : 'Username (optional)', input('username', retailer?.username, { required: Boolean(retailer), maxlength: 80, autocapitalize: 'none', spellcheck: 'false' }), 'Used with the password. No spaces.'),
+      field(retailer ? 'New password' : optional ? 'Password (optional)' : 'Password', password, retailer
+        ? 'Leave empty to keep things as they are. A new one signs them out everywhere.' : 'At least 6 characters.'));
+    const type = h('select', { id: 'f-type', name: 'type', value: retailer?.type ?? 'franchise', onchange: showLogin }, Object.entries(TYPES).map(([value, label]) => option(value, label)));
+    function showLogin() {
+      login.hidden = type.value !== 'franchise';
+      password.required = !login.hidden && !retailer && !optional;
+    }
+    showLogin();
     const form = formDialog({
       title: retailer ? 'Edit retailer' : 'Add retailer',
       action: retailer ? 'Save changes' : 'Add retailer',
       fields: [
         field('Entity name', input('name', retailer?.name, { required: true, maxlength: 120 }), 'As in your customer master. They see it when they sign in.'),
         h('div', { class: 'pair' },
+          field('Store type', type, 'Only franchise stores sign in. The other two are for uploaded orders.'),
+          field('SO name', input('so_name', retailer?.so_name, { maxlength: 60, list: 'known-so' }), 'The sales officer who looks after this store.')),
+        h('datalist', { id: 'known-so' }, [...new Set(retailers.map((r) => r.so_name).filter(Boolean))].sort().map((value) => h('option', { value }))),
+        h('div', { class: 'pair' },
           field('SAP ship-to party', input('customer_code', retailer?.customer_code, { maxlength: 40 }), 'The shop’s own customer code in SAP.'),
           field('Sold-to party (optional)', input('sold_to', retailer?.sold_to, { maxlength: 40 }), 'Only if it’s different from the ship-to party.')),
         h('div', { class: 'pair' },
           field('Plant code', plantBox(retailer?.plant ?? '', 'Not set'), 'The SAP plant that supplies this shop.'),
-          field('Cut-off time (optional)', input('cutoff', retailer?.cutoff, { type: 'time' }), 'Only if it’s different from the usual one.')),
+          field('Nilgiris plant code', input('nilgiris_plant', retailer?.nilgiris_plant, { maxlength: 10 }), 'For products outside the focused MCs. Empty uses the one in Settings.')),
+        h('div', { class: 'pair' },
+          field('Cut-off time (optional)', input('cutoff', retailer?.cutoff, { type: 'time' }), 'Only if it’s different from the usual one.'),
+          field('SFA store code (optional)', input('sfa_code', retailer?.sfa_code, { maxlength: 40 }), 'The store’s code in the SFA app, so its orders are found.')),
         h('div', { class: 'pair' },
           field('Email', input('email', retailer?.email, { type: 'email', maxlength: 200 })),
           field('Phone', input('phone', retailer?.phone, { type: 'tel', maxlength: 40 }))),
-        h('p', { class: 'hint' }, 'They can sign in with either one. Order copies go to the email address.'),
-        field(retailer ? 'Username' : 'Username (optional)', input('username', retailer?.username, { required: Boolean(retailer), maxlength: 80, autocapitalize: 'none', spellcheck: 'false' }), 'Used with the password. No spaces.'),
-        field(retailer ? 'New password' : optional ? 'Password (optional)' : 'Password', password, retailer
-          ? 'Leave empty to keep things as they are. A new one signs them out everywhere.' : 'At least 6 characters.'),
+        login,
         field('Address (optional)', h('textarea', { id: 'f-address', name: 'address', rows: 2, maxlength: 300, value: retailer?.address })),
-        retailer && checkbox('active', 'Allowed to sign in and order', retailer.active === 1),
+        retailer && checkbox('active', 'Allowed to order', retailer.active === 1),
       ],
       save: async (values) => {
+        const signsIn = values.type === 'franchise';
+        if (!signsIn) delete values.password;
         const { username } = await api(retailer ? `/admin/retailers/${retailer.id}` : '/admin/retailers', { method: retailer ? 'PUT' : 'POST', body: { ...values, was: retailer } });
-        return () => (values.password || !retailer ? shareDetails({ ...values, username }) : toast('Changes saved.'));
+        return () => (signsIn && (values.password || !retailer) ? shareDetails({ ...values, username }) : toast(retailer ? 'Changes saved.' : `${values.name} added.`));
       },
       remove: retailer && isAdmin() && (() => formDialog({
         title: `Delete ${retailer.name}?`,
@@ -748,7 +1014,7 @@ async function showRetailers() {
 
   const importList = () => importDialog({
     title: 'Import retailers',
-    intro: 'Copy your rows from Excel or Google Sheets, with their headings, and paste them here. Use any of these headings: Ship-to party (or Customer code), Sold-to party, Plant code, Cut-off time, Entity name, Email, Phone, Address, Username, Password. Retailers already here are matched by username or ship-to party, or by the same name if they have no ship-to party yet, and updated. Columns you leave out and empty cells stay as they are. Usernames you leave out are created. So are passwords, for anyone who can’t be sent a sign-in code. That takes a while for a long list, so keep this page open.',
+    intro: 'Copy your rows from Excel or Google Sheets, with their headings, and paste them here. Use any of these headings: Ship-to party (or Customer code), Sold-to party, Plant code, Cut-off time, Entity name, Email, Phone, Address, Username, Password, Store type (Franchise, Chain or SFA), SO name, SFA store code, Nilgiris plant code. Retailers already here are matched by username or ship-to party, or by the same name if they have no ship-to party yet, and updated. Columns you leave out and empty cells stay as they are. Usernames you leave out are created. So are passwords, for anyone who can’t be sent a sign-in code. That takes a while for a long list, so keep this page open.',
     placeholder: 'Ship-to party, Plant code, Entity name, Email, Phone, Address\n100234, 1000, Sharma Stores, sharma@example.com, 98200 00000, Anna Nagar',
     save: async (pasted) => {
       // Scrambling 200 passwords can take minutes on a small server, and this reply is the only time they're shown.
@@ -762,18 +1028,19 @@ async function showRetailers() {
 
   const rows = retailers.map((r) => {
     const row = h('tr', { class: !r.active && 'off' },
-      h('td', { class: 'wide' }, h('b', {}, r.name), r.address && h('span', { class: 'sub' }, r.address)),
+      h('td', { class: 'wide' }, h('b', {}, r.name), h('span', { class: 'sub' }, [TYPES[r.type], r.so_name && `SO ${r.so_name}`].filter(Boolean).join(', ')), r.address && h('span', { class: 'sub' }, r.address)),
       h('td', { class: 'code' }, r.customer_code || h('span', { class: 'sub' }, 'No ship-to party yet'),
-        h('span', { class: 'sub' }, [r.sold_to && `Sold to ${r.sold_to}`, r.plant ? `Plant ${r.plant}` : 'No plant yet', r.cutoff && `Cut-off ${r.cutoff}`].filter(Boolean).join(', '))),
+        h('span', { class: 'sub' }, [r.sold_to && `Sold to ${r.sold_to}`, r.plant ? `Plant ${r.plant}` : 'No plant yet', r.nilgiris_plant && `Nilgiris ${r.nilgiris_plant}`, r.sfa_code && `SFA ${r.sfa_code}`, r.cutoff && `Cut-off ${r.cutoff}`].filter(Boolean).join(', '))),
       h('td', { class: 'wide' }, r.email, r.phone && h('span', { class: 'sub' }, r.phone)),
-      h('td', {}, waysIn(r).join(', '), h('span', { class: 'sub' }, r.username)),
-      h('td', {}, !r.active ? badge('failed', 'Blocked') : waysIn(r).length ? badge('success', 'Can order') : badge('warning', 'No way to sign in')),
+      h('td', {}, waysIn(r).join(', '), h('span', { class: 'sub' }, r.type === 'franchise' ? r.username : 'Orders are uploaded')),
+      h('td', {}, !r.active ? badge('failed', 'Blocked') : waysIn(r).length || r.type !== 'franchise' ? badge('success', 'Can order') : badge('warning', 'No way to sign in')),
       h('td', { class: 'last' }, h('button', { class: 'text-button', type: 'button', 'aria-label': `Edit ${r.name}`, onclick: () => edit(r) }, 'Edit')));
     return row;
   });
 
   layout('retailers',
     h('div', { class: 'page-head' }, h('h1', {}, 'Retailers'), h('div', { class: 'actions' },
+      h('a', { class: 'button', href: '#sos' }, 'Store and SO'),
       retailers.length > 0 && downloadButton('Download retailers', () => '/admin/retailers.csv', 'retailers.csv'),
       h('button', { class: 'button', type: 'button', onclick: importList }, 'Import retailers'),
       h('button', { class: 'button primary', type: 'button', onclick: () => edit() }, 'Add retailer'))),
@@ -786,10 +1053,10 @@ async function showRetailers() {
 // ---- Settings ----
 
 async function showSettings() {
-  let [{ settings }, { staff }] = await Promise.all([api('/admin/settings'), api('/admin/staff')]);
+  let [{ settings, mcs }, { staff }] = await Promise.all([api('/admin/settings'), api('/admin/staff')]);
 
   async function put(body) {
-    ({ settings } = await api('/admin/settings', { method: 'PUT', body }));
+    ({ settings, mcs } = await api('/admin/settings', { method: 'PUT', body }));
     ({ businessName } = settings);
     document.title = `Admin, ${businessName}`;
     root.querySelector('.brand img').alt = businessName;
@@ -896,11 +1163,34 @@ async function showSettings() {
         field('Division', input('sapDivision', settings.sapDivision, { required: true, maxlength: 10 }))),
       h('div', { class: 'pair' },
         field('Description column', input('sapDescription', settings.sapDescription, { maxlength: 40 })),
-        field('Text column', input('sapText', settings.sapText, { maxlength: 40 }))),
+        field('Text column', input('sapText', settings.sapText, { maxlength: 40 }), 'You can use {so} for the SO name, {expiry} for the PO expiry date, {reference} and {number}.')),
       field('Date column', h('select', { id: 'f-sapDate', name: 'sapDate', value: settings.sapDate }, option('order', 'The day it was ordered'), option('delivery', 'The delivery day'))),
-      field('PO number', input('sapPo', settings.sapPo, { required: true, maxlength: 60 }), 'You can use {customer}, {day}, {channel} and {number}, the order number. {day} is the date the way Excel counts it, such as 46178. A shop’s second order of the day gets -2 at the end, unless you use {number}.'),
+      field('PO number', input('sapPo', settings.sapPo, { required: true, maxlength: 60 }), 'You can use {customer}, {day}, {channel} and {number}, the order number. {day} is the date the way Excel counts it, such as 46178. A shop’s second order of the day gets -2 at the end, unless you use {number}. A chain’s own PO number is always used as it is.'),
+      field('PO number for SFA orders', h('select', { id: 'f-sapSfaPo', name: 'sapSfaPo', value: settings.sapSfaPo }, option('reference', 'The SFA order number'), option('usual', 'The usual PO number, as above'))),
       field('Plants', h('textarea', { id: 'f-plants', name: 'plants', rows: 6, maxlength: 5000, value: settings.plants.map(({ code, name }) => `${code} ${name}`.trim()).join('\n') }), 'One on each line: the plant code, then its name. You can paste the two columns from Excel.'),
     ],
+  });
+
+  const focused = part('Focused MCs and the Nilgiris file', 'Products in the MCs you tick go in BrandBridge’s SAP file, with everything above. All other products go in a second file, with the Nilgiris codes here. While nothing is ticked there’s one file, BrandBridge’s.', {
+    fields() {
+      const names = new Map([...settings.focusedMcs.map((name) => ({ name, products: 0 })), ...mcs].map((mc) => [mc.name.toLowerCase(), mc]));
+      const ticked = new Set(settings.focusedMcs.map((name) => name.toLowerCase()));
+      return [
+        h('div', { class: 'field', role: 'group', 'aria-label': 'Focused MCs' }, h('b', {}, 'Focused MCs'),
+          names.size ? h('div', { class: 'mcs' }, [...names].sort(([a], [b]) => a.localeCompare(b)).map(([key, { name, products }]) =>
+            h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'mc', value: name, checked: ticked.has(key) }), h('span', {}, name, h('span', { class: 'sub' }, plural(products, 'product'))))))
+            : h('p', { class: 'hint' }, 'They’re listed here once your products have a Category (MC).')),
+        h('div', { class: 'pair' },
+          field('Nilgiris sales organisation', input('nilgirisSalesOrg', settings.nilgirisSalesOrg, { maxlength: 10 }), 'Needed before the Nilgiris file can be made.'),
+          field('Nilgiris plant code', input('nilgirisPlant', settings.nilgirisPlant, { maxlength: 10 }), 'For stores without one of their own under Retailers.')),
+        h('div', { class: 'pair' },
+          field('Doc type', input('nilgirisDocType', settings.nilgirisDocType, { maxlength: 10, placeholder: settings.sapDocType })),
+          field('Distribution channel', input('nilgirisChannel', settings.nilgirisChannel, { maxlength: 10, placeholder: settings.sapChannel })),
+          field('Division', input('nilgirisDivision', settings.nilgirisDivision, { maxlength: 10, placeholder: settings.sapDivision }))),
+        h('p', { class: 'hint' }, 'Doc type, channel and division are the same as BrandBridge’s while they’re empty.'),
+      ];
+    },
+    save: ({ mc, ...values }, form) => put({ ...values, focusedMcs: [...form.querySelectorAll('[name=mc]:checked')].map((box) => box.value) }),
   });
 
   function editPerson(person) {
@@ -911,7 +1201,7 @@ async function showSettings() {
       fields: [
         field('Name', input('name', person?.name, { required: true, maxlength: 60 }), 'Shown on the orders they place.'),
         field('Can do', h('select', { id: 'f-role', name: 'role', value: person?.role ?? 'sales' },
-          option('sales', 'Sales manager: orders for any retailer, products, retailers, SAP file'), option('warehouse', 'Warehouse: see orders, change their status, SAP file'))),
+          option('sales', 'Sales manager: orders for any retailer, uploads, products, retailers, SAP file'), option('warehouse', 'Warehouse: see orders, change their status, SAP file'))),
         field('Username', input('username', person?.username, { required: true, maxlength: 80, autocapitalize: 'none', spellcheck: 'false' })),
         field(person ? 'New password' : 'Password', secretBox, person ? 'Leave empty to keep the current one. A new one signs them out everywhere.' : 'At least 8 characters.'),
         person && checkbox('active', 'Allowed to sign in', person.active === 1),
@@ -1027,7 +1317,7 @@ async function showSettings() {
     },
   });
 
-  layout('settings', h('div', { class: 'page-head' }, h('h1', {}, 'Settings')), business, team, delivery, sap, email, wording, codes, testCode, orders, staying, password);
+  layout('settings', h('div', { class: 'page-head' }, h('h1', {}, 'Settings')), business, team, delivery, sap, focused, email, wording, codes, testCode, orders, staying, password);
 }
 
 // ---- Help ----
@@ -1093,7 +1383,7 @@ async function route() {
     await refreshAccount();
     const page = location.hash.slice(1);
     if (PAGES[page] && !PAGES[page]()) location.replace('#orders');
-    await ({ '#totals': showTotals, '#products': showProducts, '#retailers': showRetailers, '#emails': showEmails, '#settings': showSettings, '#help': showHelp }[location.hash] ?? showOrders)();
+    await ({ '#upload': showUpload, '#totals': showTotals, '#sos': showSos, '#products': showProducts, '#retailers': showRetailers, '#emails': showEmails, '#settings': showSettings, '#help': showHelp }[location.hash] ?? showOrders)();
     settled();
   } catch (error) {
     await handleError(error);

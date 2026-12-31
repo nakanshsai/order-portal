@@ -12,6 +12,7 @@ export const GROUPS = {
   SIGN: 'Signing in',
   CODE: 'One-time codes',
   ORD: 'Orders',
+  UPL: 'Uploading orders',
   FORM: 'Filling in forms',
   PROD: 'Products',
   SHOP: 'Retailers',
@@ -85,6 +86,16 @@ export const ERRORS = {
   'ORD-13': [400, 'That delivery day can’t be chosen.', 'Choose one of the delivery days set under Settings, Delivery and cut-off.'],
   'ORD-14': [400, 'There are no orders to put in the SAP file.', 'Check the delivery day and plant. Orders already downloaded need “Include orders already downloaded”.'],
 
+  'UPL-01': [400, 'The file can’t be read.', 'Open it in Excel, save it again as .xlsx, and upload that.'],
+  'UPL-02': [400, 'It’s an old Excel file (.xls), or one with a password.', 'In Excel, choose File, Save As, Excel Workbook (.xlsx), without a password.'],
+  'UPL-03': [400, 'No heading row was found in the file.', 'One row needs headings for the product and the quantity, such as SKU code and Quantity. The template on the Upload page has them.'],
+  'UPL-04': [400, 'The file is too big.', 'Upload fewer days or orders at a time.'],
+  'UPL-05': [400, 'The file has no quantities.', 'Fill in the Quantity column, and upload it again.'],
+  'UPL-06': [400, 'An order in the file has a problem, so it’s left out.', 'Read the reason beside it. Usually a store or product isn’t in the portal yet, or its code is different. Put it right, then check the file again.'],
+  'UPL-07': [409, 'Something changed after the file was checked.', 'Check the file again. Nothing was saved.'],
+  'UPL-08': [400, 'No order in the file can be saved.', 'Read the reason beside each order. They may be here already.'],
+  'UPL-09': [404, 'That upload doesn’t exist.', 'Reload the page.'],
+
   'FORM-01': [400, 'A box that’s needed is empty.', 'Fill it in.'],
   'FORM-02': [400, 'The text is too long.', 'Shorten it to the length shown.'],
   'FORM-03': [400, 'The number isn’t allowed.', 'Use a whole number in the range shown.'],
@@ -108,6 +119,8 @@ export const ERRORS = {
   'SHOP-06': [400, 'The retailer would have no way to sign in.', 'Add a password, or an email or phone that codes can be sent to.'],
   'SHOP-07': [409, 'Someone else changed the retailer while they were open.', 'Close the window and open it again to see their changes.'],
   'SHOP-08': [400, 'The plant code isn’t in the list of plants.', 'Check the code, or add the plant under Settings, SAP file.'],
+  'SHOP-09': [409, 'Another store already has that SFA store code.', 'Check the code in the SFA app. Each belongs to one store.'],
+  'SHOP-10': [400, 'The store type can’t be read.', 'Use Franchise, Chain or SFA.'],
 
   'TEAM-01': [409, 'Another team member already has that username.', 'Choose a different username.'],
   'TEAM-02': [404, 'That team member doesn’t exist any more.', 'Reload the page.'],
@@ -125,6 +138,7 @@ export const ERRORS = {
   'IMP-10': [409, 'Someone changed the list while it was importing.', 'Import it again. Nothing was saved.'],
   'IMP-11': [0, 'That’s an Excel workbook, not a CSV file.', 'In Excel, choose Save As and CSV, or copy the rows and paste them.'],
   'IMP-12': [0, 'The file can’t be read as a list.', 'Choose a CSV file under 1 MB, or paste the rows.'],
+  'IMP-13': [400, 'A store in the list isn’t in the portal.', 'Correct its code or name, or add it under Retailers first.'],
 
   'SET-01': [400, 'The wording has a {detail} the portal can’t fill in.', 'Use only the ones listed in the message.'],
   'SET-02': [400, 'That choice isn’t in the list.', 'Choose one from the list.'],

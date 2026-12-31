@@ -61,11 +61,11 @@ export function createCodes({ db, settings, mailer, makeSms = createSms, log = c
     return isEmail(typed) ? typed.toLowerCase() : phoneDigits(typed, settings.values.countryCode);
   }
 
-  /** The active retailers with this email address or phone number. One owner can have several shops. */
+  /** The active franchise stores with this email address or phone number. One owner can have several shops. */
   async function retailersWith(contact) {
-    if (isEmail(contact)) return db.all('SELECT * FROM retailers WHERE active = 1 AND email = ? COLLATE NOCASE ORDER BY name', [contact]);
+    if (isEmail(contact)) return db.all(`SELECT * FROM retailers WHERE active = 1 AND type = 'franchise' AND email = ? COLLATE NOCASE ORDER BY name`, [contact]);
     // Phone numbers are kept as they were typed, so they're compared here rather than in the database.
-    return (await db.all(`SELECT * FROM retailers WHERE active = 1 AND phone != '' ORDER BY name`))
+    return (await db.all(`SELECT * FROM retailers WHERE active = 1 AND type = 'franchise' AND phone != '' ORDER BY name`))
       .filter((retailer) => contactOf(retailer.phone) === contact);
   }
 

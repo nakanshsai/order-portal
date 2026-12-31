@@ -19,7 +19,7 @@ export class ApiError extends Error {
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 const online = () => navigator.onLine !== false;
 
-async function once(path, { method = 'GET', body, timeout = 75_000, file = '' }) {
+async function once(path, { method = 'GET', body, upload, timeout = 75_000, file = '' }) {
   const stop = new AbortController();
   const timer = setTimeout(() => stop.abort(), timeout); // Long by default, because free hosting can take a minute to wake up.
   let response;
@@ -27,8 +27,8 @@ async function once(path, { method = 'GET', body, timeout = 75_000, file = '' })
   try {
     response = await fetch(`/api${path}`, {
       method,
-      headers: body ? { 'Content-Type': 'application/json' } : undefined,
-      body: body && JSON.stringify(body),
+      headers: body || upload ? { 'Content-Type': upload ? 'application/octet-stream' : 'application/json' } : undefined,
+      body: upload ?? (body && JSON.stringify(body)),
       signal: stop.signal,
     });
     content = await response.blob();
@@ -57,7 +57,7 @@ window.addEventListener('beforeunload', (event) => { if (saving) event.preventDe
 /**
  * Asks the server for something. A short break in the connection is retried quietly: always when
  * reading, and when saving only if `repeat` says doing it twice is harmless. With `file`, the start
- * of a content type, it returns the file itself.
+ * of a content type, it returns the file itself. `upload` is a File to send as it is.
  */
 export async function api(path, { repeat, ...options } = {}) {
   const reading = !options.method || options.method === 'GET';
